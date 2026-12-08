@@ -1,6 +1,8 @@
 SpiderMonkey's Intl on NeoSymbian (NeoSymbian/browser WB8a): ICU's data is not linked in on Symbian (icu_data.S is an
 empty package there); intl/components' ICU4CLibrary::Initialize reads the data file, cut to en/hy/ru by
-etc/neosymbian-icu-data.sh, from C: or Z:\resource\neoweb\ and hands it to udata_setCommonData. Behind __symbian__ or
+etc/neosymbian-icu-data.sh, from C: or Z:\resource\neoweb\ and hands it to udata_setCommonData. ICU builds with the
+SDK's libstdc++ (no gthreads) through std::mutex/condition_variable over pthreads (common/neosymbian_mutex.h), and
+without the XSI timezone variable and mmap that P.I.P.S. lacks (defs.mozbuild). Behind __symbian__ or
 OS_ARCH == "Symbian".
 
 diff --git a/config/external/icu/data/icu_data.S b/config/external/icu/data/icu_data.S
@@ -43,6 +45,23 @@ index 16ec6204..4994ff2c 100644
  DEFINES["ICU_DATA_SYMBOL"] = "%sicudt%s_dat" % (prefix, CONFIG["MOZ_ICU_VERSION"])
  SOURCES += [
      "!icu_data_hashed.S",
+diff --git a/config/external/icu/defs.mozbuild b/config/external/icu/defs.mozbuild
+index 07b5f2da..8b538cb1 100644
+--- a/config/external/icu/defs.mozbuild
++++ b/config/external/icu/defs.mozbuild
+@@ -30,6 +30,12 @@ DEFINES["UNISTR_FROM_STRING_EXPLICIT"] = "explicit"
+ # Disable dynamic loading of ICU data as a loadable library.
+ DEFINES["U_ENABLE_DYLOAD"] = 0
+ 
++# NeoSymbian: P.I.P.S.'s timezone is BSD's timezone() function, not the XSI variable (ICU then takes the offset
++# from localtime/gmtime, as on BSD), and its mmap is unusable (ICU reads files with stdio instead)
++if CONFIG["OS_ARCH"] == "Symbian":
++    DEFINES["U_HAVE_TIMEZONE"] = 0
++    DEFINES["U_HAVE_MMAP"] = 0
++
+ if not CONFIG["HAVE_LANGINFO_CODESET"]:
+     DEFINES["U_HAVE_NL_LANGINFO_CODESET"] = 0
+ 
 diff --git a/intl/components/src/ICU4CLibrary.cpp b/intl/components/src/ICU4CLibrary.cpp
 index d13bc40a..7b65a480 100644
 --- a/intl/components/src/ICU4CLibrary.cpp
@@ -100,3 +119,84 @@ index d13bc40a..7b65a480 100644
  #if !MOZ_SYSTEM_ICU
    // Explicitly set the data directory to its default value, but only when we're
    // sure that we use our in-tree ICU copy. See bug 1527879 and ICU bug
+diff --git a/intl/icu/source/common/umutex.h b/intl/icu/source/common/umutex.h
+index 1b390c6e..81981754 100644
+--- a/intl/icu/source/common/umutex.h
++++ b/intl/icu/source/common/umutex.h
+@@ -24,6 +24,9 @@
+ #include <atomic>
+ #include <condition_variable>
+ #include <mutex>
++#ifdef __symbian__
++#include "neosymbian_mutex.h"  // NeoSymbian: std::mutex over pthreads
++#endif
+ #endif
+ 
+ #include <type_traits>
+diff --git a/intl/icu/source/common/unifiedcache.cpp b/intl/icu/source/common/unifiedcache.cpp
+index 0759699a..0a44ed06 100644
+--- a/intl/icu/source/common/unifiedcache.cpp
++++ b/intl/icu/source/common/unifiedcache.cpp
+@@ -15,6 +15,9 @@
+ #include <algorithm>      // For std::max()
+ #ifndef __wasi__
+ #include <mutex>
++#ifdef __symbian__
++#include "neosymbian_mutex.h"  // NeoSymbian: std::mutex over pthreads
++#endif
+ #endif
+ 
+ #include "uassert.h"
+diff --git a/intl/icu/source/common/neosymbian_mutex.h b/intl/icu/source/common/neosymbian_mutex.h
+new file mode 100644
+index 00000000..f377e0a3
+--- /dev/null
++++ b/intl/icu/source/common/neosymbian_mutex.h
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: Apache-2.0
++// NeoSymbian (browser WB8a): std::mutex and std::condition_variable over P.I.P.S.'s pthreads. The SDK's libstdc++
++// (arm-none-eabi, built without gthreads) has lock_guard, unique_lock and a single-threaded call_once, but neither
++// of these. ICU's umutex and unifiedcache are their only users here. call_once stays single-threaded: ICU's first
++// call (umtx_init) comes from JS_Init, before any other thread can use ICU.
++
++#ifndef NEOSYMBIAN_MUTEX_H
++#define NEOSYMBIAN_MUTEX_H
++
++#include <pthread.h>
++
++#include <mutex>
++
++namespace std {
++
++class mutex {
++ public:
++  mutex() noexcept { pthread_mutex_init(&m_, nullptr); }
++  ~mutex() { pthread_mutex_destroy(&m_); }
++  mutex(const mutex&) = delete;
++  mutex& operator=(const mutex&) = delete;
++  void lock() { pthread_mutex_lock(&m_); }
++  bool try_lock() noexcept { return pthread_mutex_trylock(&m_) == 0; }
++  void unlock() { pthread_mutex_unlock(&m_); }
++  pthread_mutex_t* native_handle() noexcept { return &m_; }
++
++ private:
++  pthread_mutex_t m_;
++};
++
++class condition_variable {
++ public:
++  condition_variable() noexcept { pthread_cond_init(&c_, nullptr); }
++  ~condition_variable() { pthread_cond_destroy(&c_); }
++  condition_variable(const condition_variable&) = delete;
++  condition_variable& operator=(const condition_variable&) = delete;
++  void notify_one() noexcept { pthread_cond_signal(&c_); }
++  void notify_all() noexcept { pthread_cond_broadcast(&c_); }
++  void wait(unique_lock<mutex>& lock) { pthread_cond_wait(&c_, lock.mutex()->native_handle()); }
++
++ private:
++  pthread_cond_t c_;
++};
++
++}  // namespace std
++
++#endif  // NEOSYMBIAN_MUTEX_H

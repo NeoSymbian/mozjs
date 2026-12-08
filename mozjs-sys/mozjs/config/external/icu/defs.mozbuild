@@ -30,6 +30,12 @@ DEFINES["UNISTR_FROM_STRING_EXPLICIT"] = "explicit"
 # Disable dynamic loading of ICU data as a loadable library.
 DEFINES["U_ENABLE_DYLOAD"] = 0
 
+# NeoSymbian: P.I.P.S.'s timezone is BSD's timezone() function, not the XSI variable (ICU then takes the offset
+# from localtime/gmtime, as on BSD), and its mmap is unusable (ICU reads files with stdio instead)
+if CONFIG["OS_ARCH"] == "Symbian":
+    DEFINES["U_HAVE_TIMEZONE"] = 0
+    DEFINES["U_HAVE_MMAP"] = 0
+
 if not CONFIG["HAVE_LANGINFO_CODESET"]:
     DEFINES["U_HAVE_NL_LANGINFO_CODESET"] = 0
 
