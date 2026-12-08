@@ -26,7 +26,21 @@
 .ascii ICU_DATA_HASH
 .balign 16
 ICU_DATA_SYMBOL:
+#ifdef NEOSYMBIAN_ICU_DATA_STUB
+// NeoSymbian: an empty "CmnD" package (ICU's stubdata). The data is a file cut
+// to en, hy, ru that intl/components/src/ICU4CLibrary.cpp reads at JS_Init.
+.short 32                  // MappedData: headerSize
+.byte 0xda, 0x27           //   magic
+.short 20, 0               // UDataInfo: size, reserved
+.byte 0, 0, 2, 0           //   little endian, ASCII, sizeof(UChar), reserved
+.ascii "CmnD"              //   dataFormat
+.byte 1, 0, 0, 0           //   formatVersion
+.byte 0, 0, 0, 0           //   dataVersion
+.space 8                   // padding to headerSize
+.long 0                    // TOC: no items
+#else
 .incbin ICU_DATA_FILE
+#endif
 #ifdef __wasi__
 .size ICU_DATA_SYMBOL, . - ICU_DATA_SYMBOL
 #endif
