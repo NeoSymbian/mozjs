@@ -314,3 +314,7 @@ if CONFIG["ENABLE_JS_AOT_ICS"]:
 
 if CONFIG["FUZZING_INTERFACES"] or CONFIG["FUZZING_JS_FUZZILLI"]:
     include("/tools/fuzzing/libfuzzer-config.mozbuild")
+
+if CONFIG["OS_ARCH"] == "Symbian":
+    # NeoSymbian (browser WB8d): executable memory from an EKA2 code chunk (the e32 headers stay in this file)
+    SOURCES += ["ProcessExecutableMemorySymbian.cpp"]

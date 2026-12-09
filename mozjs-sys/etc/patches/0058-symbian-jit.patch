@@ -1,0 +1,353 @@
+SpiderMonkey's ARM JIT on NeoSymbian (NeoSymbian/browser WB8d): the Baseline Interpreter and Baseline JIT with the
+mozjs `jit` feature (Ion is off by default on Symbian). Executable memory is one disconnected local EKA2 code chunk
+(jit/ProcessExecutableMemorySymbian.cpp: TChunkCreateInfo with ECode = EUserSelfModCode, RWX), 32 MiB; commit and
+decommit per page; no protect call, so writeProtectCode (W^X) is off; FlushICache is User::IMB_Range. The CPU
+features are fixed for ARMv8-A AArch32 (VFPv4/D32, NEON, IDIV), the calling convention stays softfp. EKA2 has no
+POSIX signals with a ucontext, so wasm's trap handlers are left out (as a build without a JIT) and wasm is off.
+Behind __symbian__ or OS_ARCH == "Symbian".
+
+diff --git a/js/src/jit/JitOptions.cpp b/js/src/jit/JitOptions.cpp
+index 42f11a5d..565940f6 100644
+--- a/js/src/jit/JitOptions.cpp
++++ b/js/src/jit/JitOptions.cpp
+@@ -161,7 +161,13 @@ DefaultJitOptions::DefaultJitOptions() {
+   SET_DEFAULT(baselineJit, true);
+ 
+   // Whether the IonMonkey JIT is enabled.
++#ifdef __symbian__
++  // NeoSymbian (browser WB8d): Baseline only for now; the embedder may turn
++  // Ion on (JSJITCOMPILER_ION_ENABLE)
++  SET_DEFAULT(ion, false);
++#else
+   SET_DEFAULT(ion, true);
++#endif
+ 
+   // Whether the IonMonkey and Baseline JITs are enabled for Trusted Principals.
+   // (Ignored if ion or baselineJit is set to true.)
+@@ -312,7 +318,8 @@ DefaultJitOptions::DefaultJitOptions() {
+   // Whether the W^X policy is enforced to mark JIT code pages as either
+   // writable or executable but never both at the same time. On Apple Silicon
+   // this must always be false because we use pthread_jit_write_protect_np.
+-#ifdef JS_USE_APPLE_FAST_WX
++#if defined(JS_USE_APPLE_FAST_WX) || defined(__symbian__)
++  // NeoSymbian: the code chunk is RWX and P.I.P.S. has no working mprotect
+   SET_DEFAULT(writeProtectCode, false);
+ #else
+   SET_DEFAULT(writeProtectCode, true);
+diff --git a/js/src/jit/ProcessExecutableMemory.cpp b/js/src/jit/ProcessExecutableMemory.cpp
+index 3ac5e495..c34d9593 100644
+--- a/js/src/jit/ProcessExecutableMemory.cpp
++++ b/js/src/jit/ProcessExecutableMemory.cpp
+@@ -29,9 +29,11 @@
+ 
+ #ifdef XP_WIN
+ #  include "mozilla/StackWalk_windows.h"
+-// NeoSymbian: interpreter only (JS_CODEGEN_NONE); as WASI without wasm32,
+-// executable memory is never reserved
+-#elif defined(__wasi__) || defined(__symbian__)
++// NeoSymbian (browser WB8d): executable memory from a disconnected EKA2 code
++// chunk (ProcessExecutableMemorySymbian.cpp)
++#elif defined(__symbian__)
++#  include "jit/ProcessExecutableMemorySymbian.h"
++#elif defined(__wasi__)
+ #  if defined(JS_CODEGEN_WASM32)
+ #    include <cstdlib>
+ #  else
+@@ -394,7 +396,23 @@ static void DecommitPages(void* addr, size_t bytes) {
+     MOZ_CRASH("DecommitPages failed");
+   }
+ }
+-#elif defined(__wasi__) || defined(__symbian__)
++#elif defined(__symbian__)
++// The chunk is read/write/execute and JitOptions.writeProtectCode is off on
++// Symbian, so `protection` changes nothing.
++static void* ReserveProcessExecutableMemory(size_t bytes) {
++  return symbian::ReserveCode(bytes);
++}
++static void DeallocateProcessExecutableMemory(void* addr, size_t bytes) {
++  symbian::ReleaseCode();
++}
++[[nodiscard]] static bool CommitPages(void* addr, size_t bytes,
++                                      ProtectionSetting protection) {
++  return symbian::CommitCode(addr, bytes);
++}
++static void DecommitPages(void* addr, size_t bytes) {
++  symbian::DecommitCode(addr, bytes);
++}
++#elif defined(__wasi__)
+ #  if defined(JS_CODEGEN_WASM32)
+ static void* ReserveProcessExecutableMemory(size_t bytes) {
+   return malloc(bytes);
+@@ -968,7 +986,7 @@ bool js::jit::ReprotectRegion(void* start, size_t size,
+   // We use the C++ fence here -- and not AtomicOperations::fenceSeqCst() --
+   // primarily because ReprotectRegion will be called while we construct our own
+   // jitted atomics.  But the C++ fence is sufficient and correct, too.
+-#if defined(__wasi__) || defined(__symbian__)
++#if defined(__wasi__)
+   MOZ_CRASH("NYI FOR WASI.");
+ #else
+   std::atomic_thread_fence(std::memory_order_seq_cst);
+@@ -981,7 +999,9 @@ bool js::jit::ReprotectRegion(void* start, size_t size,
+   MOZ_CRASH("writeProtectCode should always be false on Apple Silicon");
+ #  endif
+ 
+-#  ifdef XP_WIN
++#  if defined(__symbian__)
++  // no protect call (P.I.P.S. mprotect does nothing): the code chunk stays RWX
++#  elif defined(XP_WIN)
+   DWORD flags = ProtectionSettingToFlags(protection);
+   // This is a essentially a VirtualProtect, but with lighter impact on
+   // antivirus analysis. See bug 1823634.
+diff --git a/js/src/jit/ProcessExecutableMemory.h b/js/src/jit/ProcessExecutableMemory.h
+index 4a08d4a6..0b8f3c83 100644
+--- a/js/src/jit/ProcessExecutableMemory.h
++++ b/js/src/jit/ProcessExecutableMemory.h
+@@ -16,7 +16,10 @@ namespace jit {
+ 
+ // Limit on the number of bytes of executable memory to prevent JIT spraying
+ // attacks.
+-#if JS_BITS_PER_WORD == 32
++#if defined(__symbian__)
++// NeoSymbian (browser WB8d): one 32 MiB code chunk (Baseline only, no Ion)
++static const size_t MaxCodeBytesPerProcess = 32 * 1024 * 1024;
++#elif JS_BITS_PER_WORD == 32
+ static const size_t MaxCodeBytesPerProcess = 140 * 1024 * 1024;
+ #else
+ // This is the largest number which satisfies various alignment static
+diff --git a/js/src/jit/ProcessExecutableMemorySymbian.cpp b/js/src/jit/ProcessExecutableMemorySymbian.cpp
+new file mode 100644
+index 00000000..693ca35a
+--- /dev/null
++++ b/js/src/jit/ProcessExecutableMemorySymbian.cpp
+@@ -0,0 +1,63 @@
++/* SPDX-License-Identifier: Apache-2.0
++ * NeoSymbian (browser WB8d): the JIT's executable memory (ProcessExecutableMemorySymbian.h). One disconnected local
++ * code chunk; the kernel test is e32-rs neowb1's jit_code (commit, write, IMB, call; recommit; patch on every CPU).
++ * ProcessExecutableMemory keeps its own page bitmap and lock, so this file only maps calls onto the chunk. */
++
++#include "jit/ProcessExecutableMemorySymbian.h"
++
++// default visibility: Mozilla builds with hidden visibility, and a hidden reference cannot bind to euser's exports
++#pragma GCC visibility push(default)
++#include <e32debug.h>
++#include <e32std.h>
++#pragma GCC visibility pop
++#include <stdint.h>
++
++namespace js::jit::symbian {
++
++namespace {
++
++// TChunkCreateInfo keeps its type protected and has no setter for "disconnected code": set the bits here.
++struct TCodeChunkInfo : public TChunkCreateInfo {
++  explicit TCodeChunkInfo(TInt aMaxSize) {
++    SetDisconnected(0, 0, aMaxSize);
++    iType |= 0x20;  // TChunkCreate::ECode (u32std.h): EUserSelfModCode, user read/write/execute
++  }
++};
++
++RChunk gChunk;
++uintptr_t gBase;
++
++}  // namespace
++
++void* ReserveCode(size_t aBytes) {
++  TCodeChunkInfo info{TInt(aBytes)};
++  TInt r = gChunk.Create(info);
++  if (r != KErrNone) {
++    RDebug::Printf("js jit: no %d MiB code chunk (%d)", TInt(aBytes >> 20), r);
++    return nullptr;
++  }
++  gBase = reinterpret_cast<uintptr_t>(gChunk.Base());
++  RDebug::Printf("js jit: %d MiB code at %08x", TInt(aBytes >> 20), TUint(gBase));
++  return gChunk.Base();
++}
++
++void ReleaseCode() {
++  gChunk.Close();
++  gBase = 0;
++}
++
++bool CommitCode(void* aAddr, size_t aBytes) {
++  TInt r = gChunk.Commit(TInt(reinterpret_cast<uintptr_t>(aAddr) - gBase), TInt(aBytes));
++  if (r != KErrNone) {
++    RDebug::Printf("js jit: commit %d KiB failed (%d)", TInt(aBytes >> 10), r);
++  }
++  return r == KErrNone;
++}
++
++void DecommitCode(void* aAddr, size_t aBytes) {
++  gChunk.Decommit(TInt(reinterpret_cast<uintptr_t>(aAddr) - gBase), TInt(aBytes));
++}
++
++void FlushCode(void* aCode, size_t aSize) { User::IMB_Range(aCode, static_cast<TUint8*>(aCode) + aSize); }
++
++}  // namespace js::jit::symbian
+diff --git a/js/src/jit/ProcessExecutableMemorySymbian.h b/js/src/jit/ProcessExecutableMemorySymbian.h
+new file mode 100644
+index 00000000..5e092740
+--- /dev/null
++++ b/js/src/jit/ProcessExecutableMemorySymbian.h
+@@ -0,0 +1,27 @@
++/* SPDX-License-Identifier: Apache-2.0
++ * NeoSymbian (browser WB8d): the JIT's executable memory from one disconnected EKA2 code chunk
++ * (ProcessExecutableMemorySymbian.cpp). P.I.P.S. mmap has no PROT_EXEC and its mprotect does nothing; a local chunk
++ * created with ECode is EUserSelfModCode, mapped read/write/execute, and a disconnected one commits and decommits any
++ * page. No EKA2 types here, so SpiderMonkey's sources never see the e32 headers. */
++
++#ifndef jit_ProcessExecutableMemorySymbian_h
++#define jit_ProcessExecutableMemorySymbian_h
++
++#include <stddef.h>
++
++namespace js::jit::symbian {
++
++// Reserve `bytes` of address space (nothing committed); null if the process can't get it.
++void* ReserveCode(size_t bytes);
++// Close the chunk Reserve made.
++void ReleaseCode();
++// Commit pages of the reservation (read/write/execute); false when memory is out.
++bool CommitCode(void* addr, size_t bytes);
++// Decommit pages, which then fault until committed again.
++void DecommitCode(void* addr, size_t bytes);
++// User::IMB_Range: make code written to [code, code+size) visible to instruction fetch on every CPU.
++void FlushCode(void* code, size_t size);
++
++}  // namespace js::jit::symbian
++
++#endif  // jit_ProcessExecutableMemorySymbian_h
+diff --git a/js/src/jit/arm/Architecture-arm.cpp b/js/src/jit/arm/Architecture-arm.cpp
+index 82c37d2d..87b7ab85 100644
+--- a/js/src/jit/arm/Architecture-arm.cpp
++++ b/js/src/jit/arm/Architecture-arm.cpp
+@@ -4,7 +4,7 @@
+ 
+ #include "jit/arm/Architecture-arm.h"
+ 
+-#if !defined(JS_SIMULATOR_ARM) && !defined(__APPLE__)
++#if !defined(JS_SIMULATOR_ARM) && !defined(__APPLE__) && !defined(__symbian__)
+ #  include <elf.h>
+ #endif
+ 
+@@ -18,6 +18,9 @@
+ #if defined(XP_IOS)
+ #  include <libkern/OSCacheControl.h>
+ #endif
++#if defined(__symbian__)
++#  include "jit/ProcessExecutableMemorySymbian.h"  // symbian::FlushCode
++#endif
+ 
+ #include "jit/arm/Assembler-arm.h"
+ #include "jit/FlushICache.h"  // js::jit::FlushICache
+@@ -337,6 +340,16 @@ static auto ReadARMHwCapFlags() {
+   capabilities += ARMCapability::ARMv7;
+ #  endif
+ 
++#  if defined(__symbian__)
++  // NeoSymbian (browser WB8d): the user side is ARMv8-A AArch32 (Cortex-A55/A75
++  // on the Pixel, A55 on QEMU virt), built softfp: no /proc to read, and the
++  // compiler macros say nothing of VFP under softfp. ARMv8 has all of these.
++  capabilities += {ARMCapability::ARMv7, ARMCapability::VFP,
++                   ARMCapability::VFPv3, ARMCapability::VFPv4,
++                   ARMCapability::VFPD32, ARMCapability::Neon,
++                   ARMCapability::IDivA};
++#  endif
++
+ #  if defined(__APPLE__)
+ #    if defined(__ARM_NEON__)
+   capabilities += ARMCapability::Neon;
+@@ -500,6 +513,9 @@ void FlushICache(void* code, size_t size) {
+ #elif defined(__FreeBSD__) || defined(__NetBSD__)
+   __clear_cache(code, reinterpret_cast<char*>(code) + size);
+ 
++#elif defined(__symbian__)
++  symbian::FlushCode(code, size);  // User::IMB_Range
++
+ #elif defined(XP_IOS)
+   sys_icache_invalidate(code, size);
+ 
+diff --git a/js/src/jit/moz.build b/js/src/jit/moz.build
+index 6e7710e6..f38e375e 100644
+--- a/js/src/jit/moz.build
++++ b/js/src/jit/moz.build
+@@ -314,3 +314,7 @@ if CONFIG["ENABLE_JS_AOT_ICS"]:
+ 
+ if CONFIG["FUZZING_INTERFACES"] or CONFIG["FUZZING_JS_FUZZILLI"]:
+     include("/tools/fuzzing/libfuzzer-config.mozbuild")
++
++if CONFIG["OS_ARCH"] == "Symbian":
++    # NeoSymbian (browser WB8d): executable memory from an EKA2 code chunk (the e32 headers stay in this file)
++    SOURCES += ["ProcessExecutableMemorySymbian.cpp"]
+diff --git a/js/src/wasm/WasmSignalHandlers.cpp b/js/src/wasm/WasmSignalHandlers.cpp
+index 817f93cc..e339a60a 100644
+--- a/js/src/wasm/WasmSignalHandlers.cpp
++++ b/js/src/wasm/WasmSignalHandlers.cpp
+@@ -39,7 +39,14 @@
+ using namespace js;
+ using namespace js::wasm;
+ 
+-#if !defined(JS_CODEGEN_NONE)
++// NeoSymbian (browser WB8d): EKA2 has no POSIX signals with a ucontext, so
++// Symbian's JIT build runs without wasm's trap handlers (and without wasm:
++// EnsureFullSignalHandlers fails), as a build without a JIT does.
++#if defined(JS_CODEGEN_NONE) || defined(__symbian__)
++#  define WASM_NO_SIGNAL_HANDLERS
++#endif
++
++#if !defined(WASM_NO_SIGNAL_HANDLERS)
+ 
+ // =============================================================================
+ // This following pile of macros and includes defines the ToRegisterState() and
+@@ -861,10 +868,10 @@ struct InstallState {
+ MOZ_RUNINIT static ExclusiveData<InstallState> sEagerInstallState(
+     mutexid::WasmSignalInstallState);
+ 
+-#endif  // !(JS_CODEGEN_NONE)
++#endif  // !(WASM_NO_SIGNAL_HANDLERS)
+ 
+ void wasm::EnsureEagerProcessSignalHandlers() {
+-#ifdef JS_CODEGEN_NONE
++#ifdef WASM_NO_SIGNAL_HANDLERS
+   // If there is no JIT, then there should be no Wasm signal handlers.
+   return;
+ #else
+@@ -939,7 +946,7 @@ void wasm::EnsureEagerProcessSignalHandlers() {
+ #endif
+ }
+ 
+-#ifndef JS_CODEGEN_NONE
++#ifndef WASM_NO_SIGNAL_HANDLERS
+ MOZ_RUNINIT static ExclusiveData<InstallState> sLazyInstallState(
+     mutexid::WasmSignalInstallState);
+ 
+@@ -979,10 +986,10 @@ static bool EnsureLazyProcessSignalHandlers() {
+   lazyInstallState->success = true;
+   return true;
+ }
+-#endif  // JS_CODEGEN_NONE
++#endif  // WASM_NO_SIGNAL_HANDLERS
+ 
+ bool wasm::EnsureFullSignalHandlers(JSContext* cx) {
+-#ifdef JS_CODEGEN_NONE
++#ifdef WASM_NO_SIGNAL_HANDLERS
+   return false;
+ #else
+   if (cx->wasm().triedToInstallSignalHandlers) {
+@@ -1031,7 +1038,7 @@ bool wasm::EnsureFullSignalHandlers(JSContext* cx) {
+ 
+ bool wasm::MemoryAccessTraps(const RegisterState& regs, uint8_t* addr,
+                              uint32_t numBytes, uint8_t** newPC) {
+-#ifdef JS_CODEGEN_NONE
++#ifdef WASM_NO_SIGNAL_HANDLERS
+   return false;
+ #else
+   const wasm::CodeBlock* codeBlock = wasm::LookupCodeBlock(regs.pc);
+@@ -1109,7 +1116,7 @@ bool wasm::MemoryAccessTraps(const RegisterState& regs, uint8_t* addr,
+ 
+ bool wasm::HandleIllegalInstruction(const RegisterState& regs,
+                                     uint8_t** newPC) {
+-#ifdef JS_CODEGEN_NONE
++#ifdef WASM_NO_SIGNAL_HANDLERS
+   return false;
+ #else
+   const wasm::CodeBlock* codeBlock = wasm::LookupCodeBlock(regs.pc);

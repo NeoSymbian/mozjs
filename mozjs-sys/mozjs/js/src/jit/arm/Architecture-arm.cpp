@@ -4,7 +4,7 @@
 
 #include "jit/arm/Architecture-arm.h"
 
-#if !defined(JS_SIMULATOR_ARM) && !defined(__APPLE__)
+#if !defined(JS_SIMULATOR_ARM) && !defined(__APPLE__) && !defined(__symbian__)
 #  include <elf.h>
 #endif
 
@@ -17,6 +17,9 @@
 
 #if defined(XP_IOS)
 #  include <libkern/OSCacheControl.h>
+#endif
+#if defined(__symbian__)
+#  include "jit/ProcessExecutableMemorySymbian.h"  // symbian::FlushCode
 #endif
 
 #include "jit/arm/Assembler-arm.h"
@@ -337,6 +340,16 @@ static auto ReadARMHwCapFlags() {
   capabilities += ARMCapability::ARMv7;
 #  endif
 
+#  if defined(__symbian__)
+  // NeoSymbian (browser WB8d): the user side is ARMv8-A AArch32 (Cortex-A55/A75
+  // on the Pixel, A55 on QEMU virt), built softfp: no /proc to read, and the
+  // compiler macros say nothing of VFP under softfp. ARMv8 has all of these.
+  capabilities += {ARMCapability::ARMv7, ARMCapability::VFP,
+                   ARMCapability::VFPv3, ARMCapability::VFPv4,
+                   ARMCapability::VFPD32, ARMCapability::Neon,
+                   ARMCapability::IDivA};
+#  endif
+
 #  if defined(__APPLE__)
 #    if defined(__ARM_NEON__)
   capabilities += ARMCapability::Neon;
@@ -499,6 +512,9 @@ void FlushICache(void* code, size_t size) {
 
 #elif defined(__FreeBSD__) || defined(__NetBSD__)
   __clear_cache(code, reinterpret_cast<char*>(code) + size);
+
+#elif defined(__symbian__)
+  symbian::FlushCode(code, size);  // User::IMB_Range
 
 #elif defined(XP_IOS)
   sys_icache_invalidate(code, size);
