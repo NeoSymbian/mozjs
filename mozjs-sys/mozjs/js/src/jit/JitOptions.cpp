@@ -161,7 +161,13 @@ DefaultJitOptions::DefaultJitOptions() {
   SET_DEFAULT(baselineJit, true);
 
   // Whether the IonMonkey JIT is enabled.
+#ifdef __symbian__
+  // NeoSymbian (browser WB8d): Baseline only for now; the embedder may turn
+  // Ion on (JSJITCOMPILER_ION_ENABLE)
+  SET_DEFAULT(ion, false);
+#else
   SET_DEFAULT(ion, true);
+#endif
 
   // Whether the IonMonkey and Baseline JITs are enabled for Trusted Principals.
   // (Ignored if ion or baselineJit is set to true.)
@@ -312,7 +318,8 @@ DefaultJitOptions::DefaultJitOptions() {
   // Whether the W^X policy is enforced to mark JIT code pages as either
   // writable or executable but never both at the same time. On Apple Silicon
   // this must always be false because we use pthread_jit_write_protect_np.
-#ifdef JS_USE_APPLE_FAST_WX
+#if defined(JS_USE_APPLE_FAST_WX) || defined(__symbian__)
+  // NeoSymbian: the code chunk is RWX and P.I.P.S. has no working mprotect
   SET_DEFAULT(writeProtectCode, false);
 #else
   SET_DEFAULT(writeProtectCode, true);
