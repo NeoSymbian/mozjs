@@ -15,6 +15,9 @@
 #include <algorithm>      // For std::max()
 #ifndef __wasi__
 #include <mutex>
+#ifdef __symbian__
+#include "neosymbian_mutex.h"  // NeoSymbian: std::mutex over pthreads
+#endif
 #endif
 
 #include "uassert.h"

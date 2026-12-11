@@ -24,6 +24,9 @@ data_dir = {
 }
 endianness = CONFIG["TARGET_ENDIANNESS"] or "little"
 DEFINES["ICU_DATA_FILE"] = '"%s/%s"' % (data_dir[endianness], data_file[endianness])
+# NeoSymbian: the data is read from a file at JS_Init, not linked in (icu_data.S)
+if CONFIG["OS_ARCH"] == "Symbian":
+    DEFINES["NEOSYMBIAN_ICU_DATA_STUB"] = True
 DEFINES["ICU_DATA_SYMBOL"] = "%sicudt%s_dat" % (prefix, CONFIG["MOZ_ICU_VERSION"])
 SOURCES += [
     "!icu_data_hashed.S",

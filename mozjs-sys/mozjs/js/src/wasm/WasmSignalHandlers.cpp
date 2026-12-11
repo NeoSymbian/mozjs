@@ -39,7 +39,14 @@
 using namespace js;
 using namespace js::wasm;
 
-#if !defined(JS_CODEGEN_NONE)
+// NeoSymbian (browser WB8d): EKA2 has no POSIX signals with a ucontext, so
+// Symbian's JIT build runs without wasm's trap handlers (and without wasm:
+// EnsureFullSignalHandlers fails), as a build without a JIT does.
+#if defined(JS_CODEGEN_NONE) || defined(__symbian__)
+#  define WASM_NO_SIGNAL_HANDLERS
+#endif
+
+#if !defined(WASM_NO_SIGNAL_HANDLERS)
 
 // =============================================================================
 // This following pile of macros and includes defines the ToRegisterState() and
@@ -861,10 +868,10 @@ struct InstallState {
 MOZ_RUNINIT static ExclusiveData<InstallState> sEagerInstallState(
     mutexid::WasmSignalInstallState);
 
-#endif  // !(JS_CODEGEN_NONE)
+#endif  // !(WASM_NO_SIGNAL_HANDLERS)
 
 void wasm::EnsureEagerProcessSignalHandlers() {
-#ifdef JS_CODEGEN_NONE
+#ifdef WASM_NO_SIGNAL_HANDLERS
   // If there is no JIT, then there should be no Wasm signal handlers.
   return;
 #else
@@ -939,7 +946,7 @@ void wasm::EnsureEagerProcessSignalHandlers() {
 #endif
 }
 
-#ifndef JS_CODEGEN_NONE
+#ifndef WASM_NO_SIGNAL_HANDLERS
 MOZ_RUNINIT static ExclusiveData<InstallState> sLazyInstallState(
     mutexid::WasmSignalInstallState);
 
@@ -979,10 +986,10 @@ static bool EnsureLazyProcessSignalHandlers() {
   lazyInstallState->success = true;
   return true;
 }
-#endif  // JS_CODEGEN_NONE
+#endif  // WASM_NO_SIGNAL_HANDLERS
 
 bool wasm::EnsureFullSignalHandlers(JSContext* cx) {
-#ifdef JS_CODEGEN_NONE
+#ifdef WASM_NO_SIGNAL_HANDLERS
   return false;
 #else
   if (cx->wasm().triedToInstallSignalHandlers) {
@@ -1031,7 +1038,7 @@ bool wasm::EnsureFullSignalHandlers(JSContext* cx) {
 
 bool wasm::MemoryAccessTraps(const RegisterState& regs, uint8_t* addr,
                              uint32_t numBytes, uint8_t** newPC) {
-#ifdef JS_CODEGEN_NONE
+#ifdef WASM_NO_SIGNAL_HANDLERS
   return false;
 #else
   const wasm::CodeBlock* codeBlock = wasm::LookupCodeBlock(regs.pc);
@@ -1109,7 +1116,7 @@ bool wasm::MemoryAccessTraps(const RegisterState& regs, uint8_t* addr,
 
 bool wasm::HandleIllegalInstruction(const RegisterState& regs,
                                     uint8_t** newPC) {
-#ifdef JS_CODEGEN_NONE
+#ifdef WASM_NO_SIGNAL_HANDLERS
   return false;
 #else
   const wasm::CodeBlock* codeBlock = wasm::LookupCodeBlock(regs.pc);

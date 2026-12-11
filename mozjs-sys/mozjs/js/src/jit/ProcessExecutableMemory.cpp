@@ -29,9 +29,11 @@
 
 #ifdef XP_WIN
 #  include "mozilla/StackWalk_windows.h"
-// NeoSymbian: interpreter only (JS_CODEGEN_NONE); as WASI without wasm32,
-// executable memory is never reserved
-#elif defined(__wasi__) || defined(__symbian__)
+// NeoSymbian (browser WB8d): executable memory from a disconnected EKA2 code
+// chunk (ProcessExecutableMemorySymbian.cpp)
+#elif defined(__symbian__)
+#  include "jit/ProcessExecutableMemorySymbian.h"
+#elif defined(__wasi__)
 #  if defined(JS_CODEGEN_WASM32)
 #    include <cstdlib>
 #  else
@@ -394,7 +396,23 @@ static void DecommitPages(void* addr, size_t bytes) {
     MOZ_CRASH("DecommitPages failed");
   }
 }
-#elif defined(__wasi__) || defined(__symbian__)
+#elif defined(__symbian__)
+// The chunk is read/write/execute and JitOptions.writeProtectCode is off on
+// Symbian, so `protection` changes nothing.
+static void* ReserveProcessExecutableMemory(size_t bytes) {
+  return symbian::ReserveCode(bytes);
+}
+static void DeallocateProcessExecutableMemory(void* addr, size_t bytes) {
+  symbian::ReleaseCode();
+}
+[[nodiscard]] static bool CommitPages(void* addr, size_t bytes,
+                                      ProtectionSetting protection) {
+  return symbian::CommitCode(addr, bytes);
+}
+static void DecommitPages(void* addr, size_t bytes) {
+  symbian::DecommitCode(addr, bytes);
+}
+#elif defined(__wasi__)
 #  if defined(JS_CODEGEN_WASM32)
 static void* ReserveProcessExecutableMemory(size_t bytes) {
   return malloc(bytes);
@@ -968,7 +986,7 @@ bool js::jit::ReprotectRegion(void* start, size_t size,
   // We use the C++ fence here -- and not AtomicOperations::fenceSeqCst() --
   // primarily because ReprotectRegion will be called while we construct our own
   // jitted atomics.  But the C++ fence is sufficient and correct, too.
-#if defined(__wasi__) || defined(__symbian__)
+#if defined(__wasi__)
   MOZ_CRASH("NYI FOR WASI.");
 #else
   std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -981,7 +999,9 @@ bool js::jit::ReprotectRegion(void* start, size_t size,
   MOZ_CRASH("writeProtectCode should always be false on Apple Silicon");
 #  endif
 
-#  ifdef XP_WIN
+#  if defined(__symbian__)
+  // no protect call (P.I.P.S. mprotect does nothing): the code chunk stays RWX
+#  elif defined(XP_WIN)
   DWORD flags = ProtectionSettingToFlags(protection);
   // This is a essentially a VirtualProtect, but with lighter impact on
   // antivirus analysis. See bug 1823634.
