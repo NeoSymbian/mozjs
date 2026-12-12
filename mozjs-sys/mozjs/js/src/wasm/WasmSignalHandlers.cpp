@@ -24,6 +24,7 @@
 #include "vm/Realm.h"
 #include "vm/Runtime.h"
 #include "wasm/WasmCode.h"
+#include "wasm/WasmFrameIter.h"  // GetNearestEffectiveInstance
 #include "wasm/WasmInstance.h"
 
 #if defined(XP_WIN)
@@ -40,8 +41,8 @@ using namespace js;
 using namespace js::wasm;
 
 // NeoSymbian (browser WB8d): EKA2 has no POSIX signals with a ucontext, so
-// Symbian's JIT build runs without wasm's trap handlers (and without wasm:
-// EnsureFullSignalHandlers fails), as a build without a JIT does.
+// Symbian's JIT build runs without wasm's trap handlers, as a build without a
+// JIT does. Since WB10j its traps are calls instead (SymbianHandleTrap below).
 #if defined(JS_CODEGEN_NONE) || defined(__symbian__)
 #  define WASM_NO_SIGNAL_HANDLERS
 #endif
@@ -989,7 +990,12 @@ static bool EnsureLazyProcessSignalHandlers() {
 #endif  // WASM_NO_SIGNAL_HANDLERS
 
 bool wasm::EnsureFullSignalHandlers(JSContext* cx) {
-#ifdef WASM_NO_SIGNAL_HANDLERS
+#if defined(__symbian__) && defined(JS_CODEGEN_ARM)
+  // NeoSymbian (browser WB10j): no handler is needed: traps are explicit calls
+  // (SymbianHandleTrap), bounds are checked against the memory's length
+  // (WasmMemoryObject::movingGrowable), interrupts and the stack are polled
+  return true;
+#elif defined(WASM_NO_SIGNAL_HANDLERS)
   return false;
 #else
   if (cx->wasm().triedToInstallSignalHandlers) {
@@ -1147,3 +1153,34 @@ bool wasm::HandleIllegalInstruction(const RegisterState& regs,
   return true;
 #endif
 }
+
+#if defined(__symbian__) && defined(JS_CODEGEN_ARM)
+// NeoSymbian (browser WB10j): HandleTrap without a signal. The trap entry stub
+// (GenerateSymbianTrapEntry) passes the trapping code's registers; this starts
+// the trap as the signal handler does and returns the trap exit to jump to.
+void* wasm::SymbianHandleTrap(uint8_t* pc, uint8_t* fp, uint8_t* sp,
+                              uint8_t* lr) {
+  const CodeBlock* codeBlock = LookupCodeBlock(pc);
+  Trap trap;
+  TrapSite trapSite;
+  MOZ_RELEASE_ASSERT(codeBlock && codeBlock->lookupTrap(pc, &trap, &trapSite),
+                     "wasm trap call from no trap site");
+
+  // As HandleTrap: fp is a wasm Frame, the caller's for IndirectCallBadSig
+  auto* frame = reinterpret_cast<Frame*>(fp);
+  Instance* instance = GetNearestEffectiveInstance(frame);
+  MOZ_RELEASE_ASSERT(&instance->code() == codeBlock->code ||
+                     trap == Trap::IndirectCallBadSig);
+  ((FrameWithInstances*)frame)->setCalleeInstance(instance);
+
+  RegisterState regs;
+  regs.pc = pc;
+  regs.fp = fp;
+  regs.sp = sp;
+  regs.lr = lr;
+  JSContext* cx =
+      instance->realm()->runtimeFromAnyThread()->mainContextFromAnyThread();
+  cx->activation()->asJit()->startWasmTrap(trap, trapSite, regs);
+  return codeBlock->code->trapCode();
+}
+#endif

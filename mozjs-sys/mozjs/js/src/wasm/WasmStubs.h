@@ -265,6 +265,12 @@ extern void GenerateTrapExitRegisterOffsets(jit::RegisterOffsets* offsets,
 extern bool GenerateProvisionalLazyJitEntryStub(jit::MacroAssembler& masm,
                                                 Offsets* offsets);
 
+#if defined(__symbian__) && defined(JS_CODEGEN_ARM)
+// NeoSymbian (browser WB10j): the stub wasm code calls at a trap
+extern bool GenerateSymbianTrapEntry(jit::MacroAssembler& masm,
+                                     Offsets* offsets);
+#endif
+
 // A value that is written into the trap exit frame, which is useful for
 // cross-checking during garbage collection.
 static constexpr uintptr_t TrapExitDummyValue = 1337;

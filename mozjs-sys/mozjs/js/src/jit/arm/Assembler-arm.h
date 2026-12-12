@@ -322,7 +322,13 @@ static_assert(JitStackAlignment % SimdMemoryAlignment == 0,
               "for SIMD accesses.");
 
 static const uint32_t WasmStackAlignment = SimdMemoryAlignment;
+#ifdef __symbian__
+// NeoSymbian (browser WB10j): a trap is `push {lr}; movw/movt ip; blx ip`, a call
+// to the trap entry stub, as EKA2 has no signals (MacroAssembler::wasmTrap)
+static const uint32_t WasmTrapInstructionLength = 16;
+#else
 static const uint32_t WasmTrapInstructionLength = 4;
+#endif
 
 // See comments in wasm::GenerateFunctionPrologue.  The difference between these
 // is the size of the largest callable prologue on the platform.

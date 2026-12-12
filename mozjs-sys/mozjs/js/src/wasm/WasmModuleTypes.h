@@ -877,7 +877,15 @@ struct MemoryDesc {
   bool isShared() const { return limits.shared == Shareable::True; }
 
   // Whether a backing store for this memory may move when grown.
+#ifdef __symbian__
+  // NeoSymbian (browser WB10j): no signals, so no guard pages to catch an
+  // access past the length: every memory (none is shared there) is mapped to
+  // its length and moves when it grows, so the bounds check is the length
+  // (WasmMemoryObject::movingGrowable)
+  bool canMovingGrow() const { return !isShared(); }
+#else
   bool canMovingGrow() const { return limits.maximum.isNothing(); }
+#endif
 
   // Whether the boundsCheckLimit will always fit within 32 bits. See the SMDOC
   // for "WASM Linear Memory structure".

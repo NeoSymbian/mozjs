@@ -1872,6 +1872,9 @@ void* wasm::AddressOf(SymbolicAddress imm, ABIFunctionType* abiType) {
     return FuncCast(entry, *abiType);
       FOR_EACH_BUILTIN_MODULE_FUNC(VISIT_BUILTIN_FUNC)
 #undef VISIT_BUILTIN_FUNC
+#ifdef __symbian__
+    case SymbolicAddress::SymbianTrapEntry:  // a stub: SymbolicAddressTarget
+#endif
     case SymbolicAddress::Limit:
       break;
   }
@@ -1908,6 +1911,9 @@ bool wasm::NeedsBuiltinThunk(SymbolicAddress sym) {
     // No thunk, because they do their work within the activation
     case SymbolicAddress::HandleThrow:  // GenerateThrowStub
     case SymbolicAddress::HandleTrap:   // GenerateTrapExit
+#ifdef __symbian__
+    case SymbolicAddress::SymbianTrapEntry:  // GenerateSymbianTrapEntry
+#endif
       return false;
 
     // No thunk, because some work has to be done within the activation before
@@ -2228,6 +2234,9 @@ struct BuiltinThunks {
   TypedNativeToCodeRangeMap typedNativeToCodeRange;
   SymbolicAddressToCodeRangeArray symbolicAddressToCodeRange;
   uint32_t provisionalLazyJitEntryOffset = 0;
+#ifdef __symbian__
+  uint32_t symbianTrapEntryOffset = 0;
+#endif
 
   BuiltinThunks() : codeBase(nullptr), codeSize(0) {}
 
@@ -2338,6 +2347,15 @@ bool wasm::EnsureBuiltinThunksInitialized(
   }
   thunks->provisionalLazyJitEntryOffset = provisionalLazyJitEntryOffsets.begin;
 
+#if defined(__symbian__) && defined(JS_CODEGEN_ARM)
+  // NeoSymbian (browser WB10j): where wasm code goes at a trap (it calls C++)
+  Offsets symbianTrapEntryOffsets;
+  if (!GenerateSymbianTrapEntry(masm, &symbianTrapEntryOffsets)) {
+    return false;
+  }
+  thunks->symbianTrapEntryOffset = symbianTrapEntryOffsets.begin;
+#endif
+
 #ifdef DEBUG
   jitContext.setIsCompilingWasm(oldFlag);
 #endif
@@ -2388,6 +2406,13 @@ void wasm::ReleaseBuiltinThunks() {
 
 void* wasm::SymbolicAddressTarget(SymbolicAddress sym) {
   MOZ_ASSERT(builtinThunks);
+
+#ifdef __symbian__
+  if (sym == SymbolicAddress::SymbianTrapEntry) {
+    const BuiltinThunks& thunks = *builtinThunks;
+    return thunks.codeBase + thunks.symbianTrapEntryOffset;
+  }
+#endif
 
   ABIFunctionType abiType;
   void* funcPtr = AddressOf(sym, &abiType);

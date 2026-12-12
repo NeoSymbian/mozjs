@@ -29,6 +29,7 @@
 #include "wasm/WasmGenerator.h"
 #include "wasm/WasmInstance.h"
 #include "wasm/WasmPI.h"
+#include "wasm/WasmSignalHandlers.h"  // SymbianHandleTrap
 #include "wasm/WasmStacks.h"
 
 #include "jit/MacroAssembler-inl.h"
@@ -3474,6 +3475,58 @@ bool wasm::GenerateEntryStubs(MacroAssembler& masm, size_t funcExportIndex,
   return codeRanges->emplaceBack(CodeRange::JitEntry, fe.funcIndex(),
                                  jitOffsets);
 }
+
+#if defined(__symbian__) && defined(JS_CODEGEN_ARM)
+// NeoSymbian (browser WB10j): the trap entry, one per process among the
+// builtin thunks. MacroAssembler::wasmTrap calls it with lr = the trap site +
+// WasmTrapInstructionLength and [sp] = the trapping code's lr; every other
+// register but ip is as at the trap. SymbianHandleTrap starts the trap as the
+// signal handler would; then the trap's registers are restored and the module's
+// trap exit (GenerateTrapExit) runs, as if the pc had been redirected there.
+bool wasm::GenerateSymbianTrapEntry(MacroAssembler& masm, Offsets* offsets) {
+  masm.haltingAlign(CodeAlignment);
+  masm.setFramePushed(0);
+  offsets->begin = masm.currentOffset();
+
+  // What the C++ call may clobber (softfp AAPCS: r0-r3, d0-d7, d16-d31), and
+  // r4, which keeps sp across it. lr and ip are not kept (see above).
+  const LiveRegisterSet saved(
+      GeneralRegisterSet(
+          (Registers::SetType(1) << Registers::r0) |
+          (Registers::SetType(1) << Registers::r1) |
+          (Registers::SetType(1) << Registers::r2) |
+          (Registers::SetType(1) << Registers::r3) |
+          (Registers::SetType(1) << Registers::r4)),
+      FloatRegisterSet(FloatRegisters::VolatileDoubleMask));
+  masm.PushRegsInMask(saved);
+  const int32_t savedBytes = int32_t(masm.framePushed());
+
+  // The trapping code's pc, fp, sp and lr
+  masm.computeEffectiveAddress(
+      Address(lr, -int32_t(WasmTrapInstructionLength)), r0);
+  masm.movePtr(FramePointer, r1);
+  masm.computeEffectiveAddress(
+      Address(sp, savedBytes + int32_t(sizeof(void*))), r2);
+  masm.loadPtr(Address(sp, savedBytes), r3);
+
+  using Fn = void* (*)(uint8_t*, uint8_t*, uint8_t*, uint8_t*);
+  masm.setupUnalignedABICall(r4);
+  masm.passABIArg(r0);
+  masm.passABIArg(r1);
+  masm.passABIArg(r2);
+  masm.passABIArg(r3);
+  masm.callWithABI(DynFn{JS_FUNC_TO_DATA_PTR(void*, (Fn)SymbianHandleTrap)},
+                   ABIType::General, CheckUnsafeCallWithABI::DontCheckOther);
+  masm.movePtr(ReturnReg, ScratchRegister);
+
+  masm.PopRegsInMask(saved);
+  // pop the trapping code's lr: sp is the trap's again
+  masm.as_dtr(IsLoad, 32, PostIndex, lr, DTRAddr(sp, DtrOffImm(4)));
+  masm.branch(ScratchRegister);
+
+  return FinishOffsets(masm, offsets);
+}
+#endif
 
 bool wasm::GenerateProvisionalLazyJitEntryStub(MacroAssembler& masm,
                                                Offsets* offsets) {

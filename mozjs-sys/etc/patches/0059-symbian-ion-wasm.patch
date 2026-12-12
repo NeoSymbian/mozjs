@@ -1,0 +1,533 @@
+Ion and WebAssembly on NeoSymbian (NeoSymbian/browser WB10i, WB10j), on top of 0058. Ion needs no code change: it
+stays off by default (JitOptions) and the embedder turns it on. The 32 MiB code chunk now logs each new 4 MiB of
+committed code. WebAssembly without signals (EKA2 has none with a ucontext):
+- a trap is a call, `push {lr}; movw/movt ip; blx ip` (WasmTrapInstructionLength 16), to a trap entry stub among
+  the builtin thunks (SymbolicAddress::SymbianTrapEntry, GenerateSymbianTrapEntry), which saves the registers a
+  C++ call clobbers, calls SymbianHandleTrap (the signal handler's HandleTrap from pc/fp/sp/lr) and jumps to the
+  module's trap exit with the trap's registers back; interrupts (CheckInterrupt) resume after the call;
+- every memory is mapped to its length and moves when it grows (MemoryDesc::canMovingGrow, movingGrowable), so the
+  bounds check is the length, not a guard page; shared memories (wasm threads) and toResizableBuffer are off;
+- EnsureFullSignalHandlers is true. Accesses past the length within the 64 KiB guard (an offset or a partial
+  access) read the guard's zeros instead of trapping, and a null wasm GC reference dereferenced faults the thread.
+Behind __symbian__ (and JS_CODEGEN_ARM for the trap stub).
+
+diff --git a/js/src/jit/MacroAssembler.cpp b/js/src/jit/MacroAssembler.cpp
+index 764e5ef9..1cf62320 100644
+--- a/js/src/jit/MacroAssembler.cpp
++++ b/js/src/jit/MacroAssembler.cpp
+@@ -6097,7 +6097,21 @@ void MacroAssembler::branchTestObjectNeedsProxyResultValidation(
+ 
+ void MacroAssembler::wasmTrap(wasm::Trap trap,
+                               const wasm::TrapSiteDesc& trapSiteDesc) {
++#if defined(__symbian__) && defined(JS_CODEGEN_ARM)
++  // NeoSymbian (browser WB10j): EKA2 has no signal to catch an illegal
++  // instruction with, so a trap calls the process's trap entry stub
++  // (wasm::GenerateSymbianTrapEntry), which does what the signal handler does
++  // elsewhere: lr gives it the trap site, the pushed word the trapping code's
++  // own lr. ip (the scratch register) is clobbered; a resumed trap continues
++  // after the call with every other register as it was.
++  AutoForbidPoolsAndNops afp(this, WasmTrapInstructionLength / 4);
++  FaultingCodeOffset fco(currentOffset());
++  as_dtr(IsStore, 32, PreIndex, lr, DTRAddr(sp, DtrOffImm(-4)));  // push {lr}
++  movePtr(wasm::SymbolicAddress::SymbianTrapEntry, ScratchRegister);
++  as_blx(ScratchRegister);
++#else
+   FaultingCodeOffset fco = wasmTrapInstruction();
++#endif
+   MOZ_ASSERT_IF(!oom(),
+                 currentOffset() - fco.get() == WasmTrapInstructionLength);
+ 
+diff --git a/js/src/jit/ProcessExecutableMemory.h b/js/src/jit/ProcessExecutableMemory.h
+index 0b8f3c83..0b8af849 100644
+--- a/js/src/jit/ProcessExecutableMemory.h
++++ b/js/src/jit/ProcessExecutableMemory.h
+@@ -17,7 +17,9 @@ namespace jit {
+ // Limit on the number of bytes of executable memory to prevent JIT spraying
+ // attacks.
+ #if defined(__symbian__)
+-// NeoSymbian (browser WB8d): one 32 MiB code chunk (Baseline only, no Ion)
++// NeoSymbian (browser WB8d): one 32 MiB code chunk for Baseline, Ion (WB10i) and
++// wasm (WB10j); only committed pages cost memory, and the process's address
++// space is tight (WB10b). The chunk logs each new 4 MiB high-water mark.
+ static const size_t MaxCodeBytesPerProcess = 32 * 1024 * 1024;
+ #elif JS_BITS_PER_WORD == 32
+ static const size_t MaxCodeBytesPerProcess = 140 * 1024 * 1024;
+diff --git a/js/src/jit/ProcessExecutableMemorySymbian.cpp b/js/src/jit/ProcessExecutableMemorySymbian.cpp
+index 693ca35a..f7578eea 100644
+--- a/js/src/jit/ProcessExecutableMemorySymbian.cpp
++++ b/js/src/jit/ProcessExecutableMemorySymbian.cpp
+@@ -26,6 +26,9 @@ struct TCodeChunkInfo : public TChunkCreateInfo {
+ 
+ RChunk gChunk;
+ uintptr_t gBase;
++// committed bytes and their high-water mark, logged per 4 MiB (WB10i: what Ion and wasm cost)
++size_t gCommitted;  // GCC atomics (<atomic> would redefine e32's placement new)
++size_t gLogged;
+ 
+ }  // namespace
+ 
+@@ -50,12 +53,21 @@ bool CommitCode(void* aAddr, size_t aBytes) {
+   TInt r = gChunk.Commit(TInt(reinterpret_cast<uintptr_t>(aAddr) - gBase), TInt(aBytes));
+   if (r != KErrNone) {
+     RDebug::Printf("js jit: commit %d KiB failed (%d)", TInt(aBytes >> 10), r);
++    return false;
+   }
+-  return r == KErrNone;
++  size_t now = __atomic_add_fetch(&gCommitted, aBytes, __ATOMIC_RELAXED);
++  size_t mark = now & ~size_t((4 << 20) - 1);
++  size_t logged = __atomic_load_n(&gLogged, __ATOMIC_RELAXED);
++  if (mark > logged && __atomic_compare_exchange_n(&gLogged, &logged, mark, false, __ATOMIC_RELAXED,
++                                                   __ATOMIC_RELAXED)) {
++    RDebug::Printf("js jit: %d MiB of code committed", TInt(mark >> 20));
++  }
++  return true;
+ }
+ 
+ void DecommitCode(void* aAddr, size_t aBytes) {
+   gChunk.Decommit(TInt(reinterpret_cast<uintptr_t>(aAddr) - gBase), TInt(aBytes));
++  __atomic_sub_fetch(&gCommitted, aBytes, __ATOMIC_RELAXED);
+ }
+ 
+ void FlushCode(void* aCode, size_t aSize) { User::IMB_Range(aCode, static_cast<TUint8*>(aCode) + aSize); }
+diff --git a/js/src/jit/arm/Assembler-arm.h b/js/src/jit/arm/Assembler-arm.h
+index cc8ff1db..1d3a84fc 100644
+--- a/js/src/jit/arm/Assembler-arm.h
++++ b/js/src/jit/arm/Assembler-arm.h
+@@ -322,7 +322,13 @@ static_assert(JitStackAlignment % SimdMemoryAlignment == 0,
+               "for SIMD accesses.");
+ 
+ static const uint32_t WasmStackAlignment = SimdMemoryAlignment;
++#ifdef __symbian__
++// NeoSymbian (browser WB10j): a trap is `push {lr}; movw/movt ip; blx ip`, a call
++// to the trap entry stub, as EKA2 has no signals (MacroAssembler::wasmTrap)
++static const uint32_t WasmTrapInstructionLength = 16;
++#else
+ static const uint32_t WasmTrapInstructionLength = 4;
++#endif
+ 
+ // See comments in wasm::GenerateFunctionPrologue.  The difference between these
+ // is the size of the largest callable prologue on the platform.
+diff --git a/js/src/vm/ArrayBufferObject.cpp b/js/src/vm/ArrayBufferObject.cpp
+index ee7eb810..8d0e8731 100644
+--- a/js/src/vm/ArrayBufferObject.cpp
++++ b/js/src/vm/ArrayBufferObject.cpp
+@@ -1559,6 +1559,10 @@ void ResizableArrayBufferObject::resize(size_t newByteLength) {
+   MOZ_ASSERT(newSize >= oldSize);
+   MOZ_ASSERT(newPages <= clampedMaxPages());
+   MOZ_ASSERT(newSize <= mappedSize());
++#ifdef __symbian__
++  // NeoSymbian (browser WB10j): mapped to the length only; growing moves
++  MOZ_RELEASE_ASSERT(newSize + wasm::GuardSize <= mappedSize());
++#endif
+ 
+   size_t delta = newSize - oldSize;
+   MOZ_ASSERT(delta % wasm::StandardPageSizeBytes == 0);
+@@ -1636,8 +1640,14 @@ WasmArrayRawBuffer* WasmArrayRawBuffer::AllocateWasm(
+ 
+   // If there is a specified maximum, attempt to map the whole range for
+   // clampedMaxPages. Or else map only what's required for initialPages.
++#ifdef __symbian__
++  // NeoSymbian (browser WB10j): always the initial pages; the memory moves when
++  // it grows (MemoryDesc::canMovingGrow), and a mapping is committed memory
++  Pages initialMappedPages = initialPages;
++#else
+   Pages initialMappedPages =
+       sourceMaxPages.isSome() ? clampedMaxPages : initialPages;
++#endif
+ 
+   // Use an override mapped size, or else compute the mapped size from
+   // initialMappedPages.
+@@ -2226,12 +2236,19 @@ ArrayBufferObject* ArrayBufferObject::wasmMovingGrowToPages(
+     return nullptr;
+   }
+ 
++#ifdef __symbian__
++  // NeoSymbian (browser WB10j): memories with a maximum move too; keep it
++  Pages clampedMaxPages = oldBuf->wasmClampedMaxPages();
++  Maybe<Pages> sourceMaxPages = oldBuf->wasmSourceMaxPages();
++#else
+   Pages clampedMaxPages =
+       wasm::ClampedMaxPages(t, newPages, Nothing(), /* hugeMemory */ false);
++  Maybe<Pages> sourceMaxPages = Nothing();
++#endif
+   MOZ_ASSERT(newPages.pageSize() == oldBuf->wasmPageSize());
+   WasmArrayRawBuffer* newRawBuf = WasmArrayRawBuffer::AllocateWasm(
+       oldBuf->wasmAddressType(), oldBuf->wasmPageSize(), newPages,
+-      clampedMaxPages, Nothing(), Nothing());
++      clampedMaxPages, sourceMaxPages, Nothing());
+   if (!newRawBuf) {
+     return nullptr;
+   }
+diff --git a/js/src/wasm/WasmBuiltins.cpp b/js/src/wasm/WasmBuiltins.cpp
+index 005824a1..9a5507fe 100644
+--- a/js/src/wasm/WasmBuiltins.cpp
++++ b/js/src/wasm/WasmBuiltins.cpp
+@@ -1872,6 +1872,9 @@ void* wasm::AddressOf(SymbolicAddress imm, ABIFunctionType* abiType) {
+     return FuncCast(entry, *abiType);
+       FOR_EACH_BUILTIN_MODULE_FUNC(VISIT_BUILTIN_FUNC)
+ #undef VISIT_BUILTIN_FUNC
++#ifdef __symbian__
++    case SymbolicAddress::SymbianTrapEntry:  // a stub: SymbolicAddressTarget
++#endif
+     case SymbolicAddress::Limit:
+       break;
+   }
+@@ -1908,6 +1911,9 @@ bool wasm::NeedsBuiltinThunk(SymbolicAddress sym) {
+     // No thunk, because they do their work within the activation
+     case SymbolicAddress::HandleThrow:  // GenerateThrowStub
+     case SymbolicAddress::HandleTrap:   // GenerateTrapExit
++#ifdef __symbian__
++    case SymbolicAddress::SymbianTrapEntry:  // GenerateSymbianTrapEntry
++#endif
+       return false;
+ 
+     // No thunk, because some work has to be done within the activation before
+@@ -2228,6 +2234,9 @@ struct BuiltinThunks {
+   TypedNativeToCodeRangeMap typedNativeToCodeRange;
+   SymbolicAddressToCodeRangeArray symbolicAddressToCodeRange;
+   uint32_t provisionalLazyJitEntryOffset = 0;
++#ifdef __symbian__
++  uint32_t symbianTrapEntryOffset = 0;
++#endif
+ 
+   BuiltinThunks() : codeBase(nullptr), codeSize(0) {}
+ 
+@@ -2338,6 +2347,15 @@ bool wasm::EnsureBuiltinThunksInitialized(
+   }
+   thunks->provisionalLazyJitEntryOffset = provisionalLazyJitEntryOffsets.begin;
+ 
++#if defined(__symbian__) && defined(JS_CODEGEN_ARM)
++  // NeoSymbian (browser WB10j): where wasm code goes at a trap (it calls C++)
++  Offsets symbianTrapEntryOffsets;
++  if (!GenerateSymbianTrapEntry(masm, &symbianTrapEntryOffsets)) {
++    return false;
++  }
++  thunks->symbianTrapEntryOffset = symbianTrapEntryOffsets.begin;
++#endif
++
+ #ifdef DEBUG
+   jitContext.setIsCompilingWasm(oldFlag);
+ #endif
+@@ -2389,6 +2407,13 @@ void wasm::ReleaseBuiltinThunks() {
+ void* wasm::SymbolicAddressTarget(SymbolicAddress sym) {
+   MOZ_ASSERT(builtinThunks);
+ 
++#ifdef __symbian__
++  if (sym == SymbolicAddress::SymbianTrapEntry) {
++    const BuiltinThunks& thunks = *builtinThunks;
++    return thunks.codeBase + thunks.symbianTrapEntryOffset;
++  }
++#endif
++
+   ABIFunctionType abiType;
+   void* funcPtr = AddressOf(sym, &abiType);
+ 
+diff --git a/js/src/wasm/WasmBuiltins.h b/js/src/wasm/WasmBuiltins.h
+index 0c795e75..4e753992 100644
+--- a/js/src/wasm/WasmBuiltins.h
++++ b/js/src/wasm/WasmBuiltins.h
+@@ -166,6 +166,11 @@ enum class SymbolicAddress {
+   PrintF64,
+   PrintText,
+   Printf,
++#endif
++#ifdef __symbian__
++  // NeoSymbian (browser WB10j): the trap entry stub wasm code calls at a trap
++  // (MacroAssembler::wasmTrap); not a C++ function, so AddressOf has none
++  SymbianTrapEntry,
+ #endif
+   Limit
+ };
+diff --git a/js/src/wasm/WasmCodegenTypes.cpp b/js/src/wasm/WasmCodegenTypes.cpp
+index 8b9f3263..59ff9724 100644
+--- a/js/src/wasm/WasmCodegenTypes.cpp
++++ b/js/src/wasm/WasmCodegenTypes.cpp
+@@ -144,9 +144,12 @@ void TrapSitesForKind::checkInvariants(const uint8_t* codeBase) const {
+     last = pcOffset;
+   }
+ 
++// NeoSymbian (browser WB10j): a Symbian trap site is a call, not an undefined
++// instruction (MacroAssembler::wasmTrap)
+ #  if (defined(JS_CODEGEN_X64) || defined(JS_CODEGEN_X86) ||   \
+        defined(JS_CODEGEN_ARM64) || defined(JS_CODEGEN_ARM) || \
+-       defined(JS_CODEGEN_LOONG64) || defined(JS_CODEGEN_MIPS64))
++       defined(JS_CODEGEN_LOONG64) || defined(JS_CODEGEN_MIPS64)) && \
++      !defined(__symbian__)
+   // Check that each trapsite is associated with a plausible instruction.  The
+   // required instruction kind depends on the trapsite kind.
+   //
+diff --git a/js/src/wasm/WasmFeatures.cpp b/js/src/wasm/WasmFeatures.cpp
+index 00cd6493..4c8ed554 100644
+--- a/js/src/wasm/WasmFeatures.cpp
++++ b/js/src/wasm/WasmFeatures.cpp
+@@ -48,6 +48,10 @@ static inline bool IsFuzzingIon(JSContext* cx) {
+ // directly to the flags in code below, always go via these accessors.
+ 
+ static inline bool WasmThreadsFlag(JSContext* cx) {
++#ifdef __symbian__
++  // NeoSymbian (browser WB10j): no shared memories (MemoryDesc::canMovingGrow)
++  return false;
++#endif
+   return cx->realm() &&
+          cx->realm()->creationOptions().getSharedMemoryAndAtomicsEnabled();
+ }
+diff --git a/js/src/wasm/WasmFrameIter.cpp b/js/src/wasm/WasmFrameIter.cpp
+index cdda7032..21934d9c 100644
+--- a/js/src/wasm/WasmFrameIter.cpp
++++ b/js/src/wasm/WasmFrameIter.cpp
+@@ -2622,6 +2622,9 @@ const char* wasm::ThunkedNativeToDescription(SymbolicAddress func) {
+     case SymbolicAddress::PrintF64:
+     case SymbolicAddress::PrintText:
+     case SymbolicAddress::Printf:
++#endif
++#ifdef __symbian__
++    case SymbolicAddress::SymbianTrapEntry:
+ #endif
+     case SymbolicAddress::Limit:
+       break;
+diff --git a/js/src/wasm/WasmJS.cpp b/js/src/wasm/WasmJS.cpp
+index ccd9cf46..7a8290c9 100644
+--- a/js/src/wasm/WasmJS.cpp
++++ b/js/src/wasm/WasmJS.cpp
+@@ -994,9 +994,15 @@ static bool GetLimits(JSContext* cx, HandleObject obj, LimitsKind kind,
+           return false;
+         }
+ 
++        // NeoSymbian (browser WB10j): no shared memories (wasm threads): one
++        // that can't move would need guard pages (WasmThreadsFlag)
+         if (!cx->realm()
+                  ->creationOptions()
+-                 .getSharedMemoryAndAtomicsEnabled()) {
++                 .getSharedMemoryAndAtomicsEnabled()
++#ifdef __symbian__
++            || true
++#endif
++        ) {
+           JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                                     JSMSG_WASM_NO_SHMEM_LINK);
+           return false;
+@@ -2925,7 +2931,13 @@ bool WasmMemoryObject::toResizableBufferImpl(JSContext* cx,
+     return true;
+   }
+ 
+-  if (buffer->wasmSourceMaxPages().isNothing()) {
++  // NeoSymbian (browser WB10j): a memory moves to grow there, so its buffer
++  // can't be resized in place (MemoryDesc::canMovingGrow)
++  if (buffer->wasmSourceMaxPages().isNothing()
++#ifdef __symbian__
++      || true
++#endif
++  ) {
+     JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
+                               JSMSG_WASM_MEMORY_NOT_RESIZABLE);
+     return false;
+@@ -3091,7 +3103,12 @@ bool WasmMemoryObject::isHuge() const {
+ }
+ 
+ bool WasmMemoryObject::movingGrowable() const {
++#ifdef __symbian__
++  // NeoSymbian (browser WB10j): as MemoryDesc::canMovingGrow
++  return !isHuge() && !isShared();
++#else
+   return !isHuge() && !buffer().wasmSourceMaxPages();
++#endif
+ }
+ 
+ size_t WasmMemoryObject::boundsCheckLimit() const {
+diff --git a/js/src/wasm/WasmModuleTypes.h b/js/src/wasm/WasmModuleTypes.h
+index 9f63c489..038025fb 100644
+--- a/js/src/wasm/WasmModuleTypes.h
++++ b/js/src/wasm/WasmModuleTypes.h
+@@ -877,7 +877,15 @@ struct MemoryDesc {
+   bool isShared() const { return limits.shared == Shareable::True; }
+ 
+   // Whether a backing store for this memory may move when grown.
++#ifdef __symbian__
++  // NeoSymbian (browser WB10j): no signals, so no guard pages to catch an
++  // access past the length: every memory (none is shared there) is mapped to
++  // its length and moves when it grows, so the bounds check is the length
++  // (WasmMemoryObject::movingGrowable)
++  bool canMovingGrow() const { return !isShared(); }
++#else
+   bool canMovingGrow() const { return limits.maximum.isNothing(); }
++#endif
+ 
+   // Whether the boundsCheckLimit will always fit within 32 bits. See the SMDOC
+   // for "WASM Linear Memory structure".
+diff --git a/js/src/wasm/WasmSignalHandlers.cpp b/js/src/wasm/WasmSignalHandlers.cpp
+index e339a60a..d4809f7e 100644
+--- a/js/src/wasm/WasmSignalHandlers.cpp
++++ b/js/src/wasm/WasmSignalHandlers.cpp
+@@ -24,6 +24,7 @@
+ #include "vm/Realm.h"
+ #include "vm/Runtime.h"
+ #include "wasm/WasmCode.h"
++#include "wasm/WasmFrameIter.h"  // GetNearestEffectiveInstance
+ #include "wasm/WasmInstance.h"
+ 
+ #if defined(XP_WIN)
+@@ -40,8 +41,8 @@ using namespace js;
+ using namespace js::wasm;
+ 
+ // NeoSymbian (browser WB8d): EKA2 has no POSIX signals with a ucontext, so
+-// Symbian's JIT build runs without wasm's trap handlers (and without wasm:
+-// EnsureFullSignalHandlers fails), as a build without a JIT does.
++// Symbian's JIT build runs without wasm's trap handlers, as a build without a
++// JIT does. Since WB10j its traps are calls instead (SymbianHandleTrap below).
+ #if defined(JS_CODEGEN_NONE) || defined(__symbian__)
+ #  define WASM_NO_SIGNAL_HANDLERS
+ #endif
+@@ -989,7 +990,12 @@ static bool EnsureLazyProcessSignalHandlers() {
+ #endif  // WASM_NO_SIGNAL_HANDLERS
+ 
+ bool wasm::EnsureFullSignalHandlers(JSContext* cx) {
+-#ifdef WASM_NO_SIGNAL_HANDLERS
++#if defined(__symbian__) && defined(JS_CODEGEN_ARM)
++  // NeoSymbian (browser WB10j): no handler is needed: traps are explicit calls
++  // (SymbianHandleTrap), bounds are checked against the memory's length
++  // (WasmMemoryObject::movingGrowable), interrupts and the stack are polled
++  return true;
++#elif defined(WASM_NO_SIGNAL_HANDLERS)
+   return false;
+ #else
+   if (cx->wasm().triedToInstallSignalHandlers) {
+@@ -1147,3 +1153,34 @@ bool wasm::HandleIllegalInstruction(const RegisterState& regs,
+   return true;
+ #endif
+ }
++
++#if defined(__symbian__) && defined(JS_CODEGEN_ARM)
++// NeoSymbian (browser WB10j): HandleTrap without a signal. The trap entry stub
++// (GenerateSymbianTrapEntry) passes the trapping code's registers; this starts
++// the trap as the signal handler does and returns the trap exit to jump to.
++void* wasm::SymbianHandleTrap(uint8_t* pc, uint8_t* fp, uint8_t* sp,
++                              uint8_t* lr) {
++  const CodeBlock* codeBlock = LookupCodeBlock(pc);
++  Trap trap;
++  TrapSite trapSite;
++  MOZ_RELEASE_ASSERT(codeBlock && codeBlock->lookupTrap(pc, &trap, &trapSite),
++                     "wasm trap call from no trap site");
++
++  // As HandleTrap: fp is a wasm Frame, the caller's for IndirectCallBadSig
++  auto* frame = reinterpret_cast<Frame*>(fp);
++  Instance* instance = GetNearestEffectiveInstance(frame);
++  MOZ_RELEASE_ASSERT(&instance->code() == codeBlock->code ||
++                     trap == Trap::IndirectCallBadSig);
++  ((FrameWithInstances*)frame)->setCalleeInstance(instance);
++
++  RegisterState regs;
++  regs.pc = pc;
++  regs.fp = fp;
++  regs.sp = sp;
++  regs.lr = lr;
++  JSContext* cx =
++      instance->realm()->runtimeFromAnyThread()->mainContextFromAnyThread();
++  cx->activation()->asJit()->startWasmTrap(trap, trapSite, regs);
++  return codeBlock->code->trapCode();
++}
++#endif
+diff --git a/js/src/wasm/WasmSignalHandlers.h b/js/src/wasm/WasmSignalHandlers.h
+index 07358041..49b677d5 100644
+--- a/js/src/wasm/WasmSignalHandlers.h
++++ b/js/src/wasm/WasmSignalHandlers.h
+@@ -55,6 +55,12 @@ bool MemoryAccessTraps(const RegisterState& regs, uint8_t* addr,
+ // instruction fault is expected and, if so, the value of the next PC.
+ bool HandleIllegalInstruction(const RegisterState& regs, uint8_t** newPC);
+ 
++#if defined(__symbian__) && defined(JS_CODEGEN_ARM)
++// NeoSymbian (browser WB10j): start a trap for the trap entry stub (a trap is a
++// call there, not an illegal instruction) and return the trap exit to run.
++void* SymbianHandleTrap(uint8_t* pc, uint8_t* fp, uint8_t* sp, uint8_t* lr);
++#endif
++
+ }  // namespace wasm
+ }  // namespace js
+ 
+diff --git a/js/src/wasm/WasmStubs.cpp b/js/src/wasm/WasmStubs.cpp
+index 6702ad4f..ea7a8bc4 100644
+--- a/js/src/wasm/WasmStubs.cpp
++++ b/js/src/wasm/WasmStubs.cpp
+@@ -29,6 +29,7 @@
+ #include "wasm/WasmGenerator.h"
+ #include "wasm/WasmInstance.h"
+ #include "wasm/WasmPI.h"
++#include "wasm/WasmSignalHandlers.h"  // SymbianHandleTrap
+ #include "wasm/WasmStacks.h"
+ 
+ #include "jit/MacroAssembler-inl.h"
+@@ -3475,6 +3476,58 @@ bool wasm::GenerateEntryStubs(MacroAssembler& masm, size_t funcExportIndex,
+                                  jitOffsets);
+ }
+ 
++#if defined(__symbian__) && defined(JS_CODEGEN_ARM)
++// NeoSymbian (browser WB10j): the trap entry, one per process among the
++// builtin thunks. MacroAssembler::wasmTrap calls it with lr = the trap site +
++// WasmTrapInstructionLength and [sp] = the trapping code's lr; every other
++// register but ip is as at the trap. SymbianHandleTrap starts the trap as the
++// signal handler would; then the trap's registers are restored and the module's
++// trap exit (GenerateTrapExit) runs, as if the pc had been redirected there.
++bool wasm::GenerateSymbianTrapEntry(MacroAssembler& masm, Offsets* offsets) {
++  masm.haltingAlign(CodeAlignment);
++  masm.setFramePushed(0);
++  offsets->begin = masm.currentOffset();
++
++  // What the C++ call may clobber (softfp AAPCS: r0-r3, d0-d7, d16-d31), and
++  // r4, which keeps sp across it. lr and ip are not kept (see above).
++  const LiveRegisterSet saved(
++      GeneralRegisterSet(
++          (Registers::SetType(1) << Registers::r0) |
++          (Registers::SetType(1) << Registers::r1) |
++          (Registers::SetType(1) << Registers::r2) |
++          (Registers::SetType(1) << Registers::r3) |
++          (Registers::SetType(1) << Registers::r4)),
++      FloatRegisterSet(FloatRegisters::VolatileDoubleMask));
++  masm.PushRegsInMask(saved);
++  const int32_t savedBytes = int32_t(masm.framePushed());
++
++  // The trapping code's pc, fp, sp and lr
++  masm.computeEffectiveAddress(
++      Address(lr, -int32_t(WasmTrapInstructionLength)), r0);
++  masm.movePtr(FramePointer, r1);
++  masm.computeEffectiveAddress(
++      Address(sp, savedBytes + int32_t(sizeof(void*))), r2);
++  masm.loadPtr(Address(sp, savedBytes), r3);
++
++  using Fn = void* (*)(uint8_t*, uint8_t*, uint8_t*, uint8_t*);
++  masm.setupUnalignedABICall(r4);
++  masm.passABIArg(r0);
++  masm.passABIArg(r1);
++  masm.passABIArg(r2);
++  masm.passABIArg(r3);
++  masm.callWithABI(DynFn{JS_FUNC_TO_DATA_PTR(void*, (Fn)SymbianHandleTrap)},
++                   ABIType::General, CheckUnsafeCallWithABI::DontCheckOther);
++  masm.movePtr(ReturnReg, ScratchRegister);
++
++  masm.PopRegsInMask(saved);
++  // pop the trapping code's lr: sp is the trap's again
++  masm.as_dtr(IsLoad, 32, PostIndex, lr, DTRAddr(sp, DtrOffImm(4)));
++  masm.branch(ScratchRegister);
++
++  return FinishOffsets(masm, offsets);
++}
++#endif
++
+ bool wasm::GenerateProvisionalLazyJitEntryStub(MacroAssembler& masm,
+                                                Offsets* offsets) {
+   AssertExpectedSP(masm);
+diff --git a/js/src/wasm/WasmStubs.h b/js/src/wasm/WasmStubs.h
+index d18eca70..e0d3e033 100644
+--- a/js/src/wasm/WasmStubs.h
++++ b/js/src/wasm/WasmStubs.h
+@@ -265,6 +265,12 @@ extern void GenerateTrapExitRegisterOffsets(jit::RegisterOffsets* offsets,
+ extern bool GenerateProvisionalLazyJitEntryStub(jit::MacroAssembler& masm,
+                                                 Offsets* offsets);
+ 
++#if defined(__symbian__) && defined(JS_CODEGEN_ARM)
++// NeoSymbian (browser WB10j): the stub wasm code calls at a trap
++extern bool GenerateSymbianTrapEntry(jit::MacroAssembler& masm,
++                                     Offsets* offsets);
++#endif
++
+ // A value that is written into the trap exit frame, which is useful for
+ // cross-checking during garbage collection.
+ static constexpr uintptr_t TrapExitDummyValue = 1337;

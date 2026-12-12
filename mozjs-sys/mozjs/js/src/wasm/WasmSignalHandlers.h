@@ -55,6 +55,12 @@ bool MemoryAccessTraps(const RegisterState& regs, uint8_t* addr,
 // instruction fault is expected and, if so, the value of the next PC.
 bool HandleIllegalInstruction(const RegisterState& regs, uint8_t** newPC);
 
+#if defined(__symbian__) && defined(JS_CODEGEN_ARM)
+// NeoSymbian (browser WB10j): start a trap for the trap entry stub (a trap is a
+// call there, not an illegal instruction) and return the trap exit to run.
+void* SymbianHandleTrap(uint8_t* pc, uint8_t* fp, uint8_t* sp, uint8_t* lr);
+#endif
+
 }  // namespace wasm
 }  // namespace js
 

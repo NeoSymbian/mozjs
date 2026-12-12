@@ -17,7 +17,9 @@ namespace jit {
 // Limit on the number of bytes of executable memory to prevent JIT spraying
 // attacks.
 #if defined(__symbian__)
-// NeoSymbian (browser WB8d): one 32 MiB code chunk (Baseline only, no Ion)
+// NeoSymbian (browser WB8d): one 32 MiB code chunk for Baseline, Ion (WB10i) and
+// wasm (WB10j); only committed pages cost memory, and the process's address
+// space is tight (WB10b). The chunk logs each new 4 MiB high-water mark.
 static const size_t MaxCodeBytesPerProcess = 32 * 1024 * 1024;
 #elif JS_BITS_PER_WORD == 32
 static const size_t MaxCodeBytesPerProcess = 140 * 1024 * 1024;
