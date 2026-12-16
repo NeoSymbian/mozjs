@@ -377,7 +377,7 @@ index e339a60a..d4809f7e 100644
  #if defined(JS_CODEGEN_NONE) || defined(__symbian__)
  #  define WASM_NO_SIGNAL_HANDLERS
  #endif
-@@ -989,7 +990,12 @@ static bool EnsureLazyProcessSignalHandlers() {
+@@ -989,7 +990,15 @@ static bool EnsureLazyProcessSignalHandlers() {
  #endif  // WASM_NO_SIGNAL_HANDLERS
  
  bool wasm::EnsureFullSignalHandlers(JSContext* cx) {
@@ -385,13 +385,16 @@ index e339a60a..d4809f7e 100644
 +#if defined(__symbian__) && defined(JS_CODEGEN_ARM)
 +  // NeoSymbian (browser WB10j): no handler is needed: traps are explicit calls
 +  // (SymbianHandleTrap), bounds are checked against the memory's length
-+  // (WasmMemoryObject::movingGrowable), interrupts and the stack are polled
++  // (WasmMemoryObject::movingGrowable), interrupts and the stack are polled;
++  // Module::instantiate and wasm array buffers assert haveSignalHandlers
++  cx->wasm().triedToInstallSignalHandlers = true;
++  cx->wasm().haveSignalHandlers = true;
 +  return true;
 +#elif defined(WASM_NO_SIGNAL_HANDLERS)
    return false;
  #else
    if (cx->wasm().triedToInstallSignalHandlers) {
-@@ -1147,3 +1153,34 @@ bool wasm::HandleIllegalInstruction(const RegisterState& regs,
+@@ -1147,3 +1156,34 @@ bool wasm::HandleIllegalInstruction(const RegisterState& regs,
    return true;
  #endif
  }

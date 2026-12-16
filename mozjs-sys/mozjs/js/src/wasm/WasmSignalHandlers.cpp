@@ -993,7 +993,10 @@ bool wasm::EnsureFullSignalHandlers(JSContext* cx) {
 #if defined(__symbian__) && defined(JS_CODEGEN_ARM)
   // NeoSymbian (browser WB10j): no handler is needed: traps are explicit calls
   // (SymbianHandleTrap), bounds are checked against the memory's length
-  // (WasmMemoryObject::movingGrowable), interrupts and the stack are polled
+  // (WasmMemoryObject::movingGrowable), interrupts and the stack are polled;
+  // Module::instantiate and wasm array buffers assert haveSignalHandlers
+  cx->wasm().triedToInstallSignalHandlers = true;
+  cx->wasm().haveSignalHandlers = true;
   return true;
 #elif defined(WASM_NO_SIGNAL_HANDLERS)
   return false;
