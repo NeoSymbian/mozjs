@@ -6097,7 +6097,21 @@ void MacroAssembler::branchTestObjectNeedsProxyResultValidation(
 
 void MacroAssembler::wasmTrap(wasm::Trap trap,
                               const wasm::TrapSiteDesc& trapSiteDesc) {
+#if defined(__symbian__) && defined(JS_CODEGEN_ARM)
+  // NeoSymbian (browser WB10j): EKA2 has no signal to catch an illegal
+  // instruction with, so a trap calls the process's trap entry stub
+  // (wasm::GenerateSymbianTrapEntry), which does what the signal handler does
+  // elsewhere: lr gives it the trap site, the pushed word the trapping code's
+  // own lr. ip (the scratch register) is clobbered; a resumed trap continues
+  // after the call with every other register as it was.
+  AutoForbidPoolsAndNops afp(this, WasmTrapInstructionLength / 4);
+  FaultingCodeOffset fco(currentOffset());
+  as_dtr(IsStore, 32, PreIndex, lr, DTRAddr(sp, DtrOffImm(-4)));  // push {lr}
+  movePtr(wasm::SymbolicAddress::SymbianTrapEntry, ScratchRegister);
+  as_blx(ScratchRegister);
+#else
   FaultingCodeOffset fco = wasmTrapInstruction();
+#endif
   MOZ_ASSERT_IF(!oom(),
                 currentOffset() - fco.get() == WasmTrapInstructionLength);
 
@@ -6979,6 +6993,15 @@ void MacroAssembler::wasmCallRef(const wasm::CallSiteDesc& desc,
   size_t instanceSlotOffset = FunctionExtended::offsetOfExtendedSlot(
       FunctionExtended::WASM_INSTANCE_SLOT);
   static_assert(FunctionExtended::WASM_INSTANCE_SLOT < wasm::NullPtrGuardSize);
+#if defined(__symbian__) && defined(JS_CODEGEN_ARM)
+  // NeoSymbian (browser WB10j): call_ref on null traps by a test, not a fault
+  {
+    Label notNull;
+    branchTestPtr(Assembler::NonZero, calleeFnObj, calleeFnObj, &notNull);
+    wasmTrap(wasm::Trap::NullPointerDereference, desc.toTrapSiteDesc());
+    bind(&notNull);
+  }
+#endif
   FaultingCodeOffset fco =
       loadPtr(Address(calleeFnObj, instanceSlotOffset), newInstanceTemp);
   append(wasm::Trap::NullPointerDereference, wasm::TrapMachineInsnForLoadWord(),
@@ -7044,6 +7067,15 @@ void MacroAssembler::wasmReturnCallRef(
   size_t instanceSlotOffset = FunctionExtended::offsetOfExtendedSlot(
       FunctionExtended::WASM_INSTANCE_SLOT);
   static_assert(FunctionExtended::WASM_INSTANCE_SLOT < wasm::NullPtrGuardSize);
+#if defined(__symbian__) && defined(JS_CODEGEN_ARM)
+  // NeoSymbian (browser WB10j): call_ref on null traps by a test, not a fault
+  {
+    Label notNull;
+    branchTestPtr(Assembler::NonZero, calleeFnObj, calleeFnObj, &notNull);
+    wasmTrap(wasm::Trap::NullPointerDereference, desc.toTrapSiteDesc());
+    bind(&notNull);
+  }
+#endif
   FaultingCodeOffset fco =
       loadPtr(Address(calleeFnObj, instanceSlotOffset), newInstanceTemp);
   append(wasm::Trap::NullPointerDereference, wasm::TrapMachineInsnForLoadWord(),
@@ -8529,6 +8561,16 @@ void MacroAssembler::loadWasmPinnedRegsFromInstance(
 #ifdef WASM_HAS_HEAPREG
   static_assert(wasm::Instance::offsetOfMemory0Base() < 4096,
                 "We count only on the low page being inaccessible");
+#  if defined(__symbian__) && defined(JS_CODEGEN_ARM)
+  // NeoSymbian (browser WB10j): no signal turns the null instance's fault
+  // into a trap, so test it (an indirect call to a null table slot)
+  if (trapSiteDesc) {
+    Label ok;
+    branchTestPtr(Assembler::NonZero, InstanceReg, InstanceReg, &ok);
+    wasmTrap(wasm::Trap::IndirectCallToNull, *trapSiteDesc);
+    bind(&ok);
+  }
+#  endif
   FaultingCodeOffset fco = loadPtr(
       Address(InstanceReg, wasm::Instance::offsetOfMemory0Base()), HeapReg);
   if (trapSiteDesc) {

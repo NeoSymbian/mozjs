@@ -167,6 +167,11 @@ enum class SymbolicAddress {
   PrintText,
   Printf,
 #endif
+#ifdef __symbian__
+  // NeoSymbian (browser WB10j): the trap entry stub wasm code calls at a trap
+  // (MacroAssembler::wasmTrap); not a C++ function, so AddressOf has none
+  SymbianTrapEntry,
+#endif
   Limit
 };
 

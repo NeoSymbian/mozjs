@@ -994,9 +994,15 @@ static bool GetLimits(JSContext* cx, HandleObject obj, LimitsKind kind,
           return false;
         }
 
+        // NeoSymbian (browser WB10j): no shared memories (wasm threads): one
+        // that can't move would need guard pages (WasmThreadsFlag)
         if (!cx->realm()
                  ->creationOptions()
-                 .getSharedMemoryAndAtomicsEnabled()) {
+                 .getSharedMemoryAndAtomicsEnabled()
+#ifdef __symbian__
+            || true
+#endif
+        ) {
           JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
                                     JSMSG_WASM_NO_SHMEM_LINK);
           return false;
@@ -2925,7 +2931,13 @@ bool WasmMemoryObject::toResizableBufferImpl(JSContext* cx,
     return true;
   }
 
-  if (buffer->wasmSourceMaxPages().isNothing()) {
+  // NeoSymbian (browser WB10j): a memory moves to grow there, so its buffer
+  // can't be resized in place (MemoryDesc::canMovingGrow)
+  if (buffer->wasmSourceMaxPages().isNothing()
+#ifdef __symbian__
+      || true
+#endif
+  ) {
     JS_ReportErrorNumberASCII(cx, GetErrorMessage, nullptr,
                               JSMSG_WASM_MEMORY_NOT_RESIZABLE);
     return false;
@@ -3091,7 +3103,12 @@ bool WasmMemoryObject::isHuge() const {
 }
 
 bool WasmMemoryObject::movingGrowable() const {
+#ifdef __symbian__
+  // NeoSymbian (browser WB10j): as MemoryDesc::canMovingGrow
+  return !isHuge() && !isShared();
+#else
   return !isHuge() && !buffer().wasmSourceMaxPages();
+#endif
 }
 
 size_t WasmMemoryObject::boundsCheckLimit() const {

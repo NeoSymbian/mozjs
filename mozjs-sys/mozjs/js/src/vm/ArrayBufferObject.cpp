@@ -1559,6 +1559,10 @@ void ResizableArrayBufferObject::resize(size_t newByteLength) {
   MOZ_ASSERT(newSize >= oldSize);
   MOZ_ASSERT(newPages <= clampedMaxPages());
   MOZ_ASSERT(newSize <= mappedSize());
+#ifdef __symbian__
+  // NeoSymbian (browser WB10j): mapped to the length only; growing moves
+  MOZ_RELEASE_ASSERT(newSize + wasm::GuardSize <= mappedSize());
+#endif
 
   size_t delta = newSize - oldSize;
   MOZ_ASSERT(delta % wasm::StandardPageSizeBytes == 0);
@@ -1636,8 +1640,14 @@ WasmArrayRawBuffer* WasmArrayRawBuffer::AllocateWasm(
 
   // If there is a specified maximum, attempt to map the whole range for
   // clampedMaxPages. Or else map only what's required for initialPages.
+#ifdef __symbian__
+  // NeoSymbian (browser WB10j): always the initial pages; the memory moves when
+  // it grows (MemoryDesc::canMovingGrow), and a mapping is committed memory
+  Pages initialMappedPages = initialPages;
+#else
   Pages initialMappedPages =
       sourceMaxPages.isSome() ? clampedMaxPages : initialPages;
+#endif
 
   // Use an override mapped size, or else compute the mapped size from
   // initialMappedPages.
@@ -2226,12 +2236,19 @@ ArrayBufferObject* ArrayBufferObject::wasmMovingGrowToPages(
     return nullptr;
   }
 
+#ifdef __symbian__
+  // NeoSymbian (browser WB10j): memories with a maximum move too; keep it
+  Pages clampedMaxPages = oldBuf->wasmClampedMaxPages();
+  Maybe<Pages> sourceMaxPages = oldBuf->wasmSourceMaxPages();
+#else
   Pages clampedMaxPages =
       wasm::ClampedMaxPages(t, newPages, Nothing(), /* hugeMemory */ false);
+  Maybe<Pages> sourceMaxPages = Nothing();
+#endif
   MOZ_ASSERT(newPages.pageSize() == oldBuf->wasmPageSize());
   WasmArrayRawBuffer* newRawBuf = WasmArrayRawBuffer::AllocateWasm(
       oldBuf->wasmAddressType(), oldBuf->wasmPageSize(), newPages,
-      clampedMaxPages, Nothing(), Nothing());
+      clampedMaxPages, sourceMaxPages, Nothing());
   if (!newRawBuf) {
     return nullptr;
   }

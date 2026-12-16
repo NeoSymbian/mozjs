@@ -48,6 +48,10 @@ static inline bool IsFuzzingIon(JSContext* cx) {
 // directly to the flags in code below, always go via these accessors.
 
 static inline bool WasmThreadsFlag(JSContext* cx) {
+#ifdef __symbian__
+  // NeoSymbian (browser WB10j): no shared memories (MemoryDesc::canMovingGrow)
+  return false;
+#endif
   return cx->realm() &&
          cx->realm()->creationOptions().getSharedMemoryAndAtomicsEnabled();
 }

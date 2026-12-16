@@ -144,9 +144,12 @@ void TrapSitesForKind::checkInvariants(const uint8_t* codeBase) const {
     last = pcOffset;
   }
 
+// NeoSymbian (browser WB10j): a Symbian trap site is a call, not an undefined
+// instruction (MacroAssembler::wasmTrap)
 #  if (defined(JS_CODEGEN_X64) || defined(JS_CODEGEN_X86) ||   \
        defined(JS_CODEGEN_ARM64) || defined(JS_CODEGEN_ARM) || \
-       defined(JS_CODEGEN_LOONG64) || defined(JS_CODEGEN_MIPS64))
+       defined(JS_CODEGEN_LOONG64) || defined(JS_CODEGEN_MIPS64)) && \
+      !defined(__symbian__)
   // Check that each trapsite is associated with a plausible instruction.  The
   // required instruction kind depends on the trapsite kind.
   //

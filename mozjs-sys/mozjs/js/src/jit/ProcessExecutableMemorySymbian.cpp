@@ -26,6 +26,9 @@ struct TCodeChunkInfo : public TChunkCreateInfo {
 
 RChunk gChunk;
 uintptr_t gBase;
+// committed bytes and their high-water mark, logged per 4 MiB (WB10i: what Ion and wasm cost)
+size_t gCommitted;  // GCC atomics (<atomic> would redefine e32's placement new)
+size_t gLogged;
 
 }  // namespace
 
@@ -50,12 +53,21 @@ bool CommitCode(void* aAddr, size_t aBytes) {
   TInt r = gChunk.Commit(TInt(reinterpret_cast<uintptr_t>(aAddr) - gBase), TInt(aBytes));
   if (r != KErrNone) {
     RDebug::Printf("js jit: commit %d KiB failed (%d)", TInt(aBytes >> 10), r);
+    return false;
   }
-  return r == KErrNone;
+  size_t now = __atomic_add_fetch(&gCommitted, aBytes, __ATOMIC_RELAXED);
+  size_t mark = now & ~size_t((4 << 20) - 1);
+  size_t logged = __atomic_load_n(&gLogged, __ATOMIC_RELAXED);
+  if (mark > logged && __atomic_compare_exchange_n(&gLogged, &logged, mark, false, __ATOMIC_RELAXED,
+                                                   __ATOMIC_RELAXED)) {
+    RDebug::Printf("js jit: %d MiB of code committed", TInt(mark >> 20));
+  }
+  return true;
 }
 
 void DecommitCode(void* aAddr, size_t aBytes) {
   gChunk.Decommit(TInt(reinterpret_cast<uintptr_t>(aAddr) - gBase), TInt(aBytes));
+  __atomic_sub_fetch(&gCommitted, aBytes, __ATOMIC_RELAXED);
 }
 
 void FlushCode(void* aCode, size_t aSize) { User::IMB_Range(aCode, static_cast<TUint8*>(aCode) + aSize); }

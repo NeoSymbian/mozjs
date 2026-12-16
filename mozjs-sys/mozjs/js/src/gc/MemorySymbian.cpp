@@ -1,7 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
  * NeoSymbian: the GC's pages from one disconnected EKA2 chunk (MemorySymbian.h; docs browser-js.md). The chunk
- * reserves the largest of 1 GiB, 512, 256 and 128 MiB the process can get (its local data area is about 2 GiB); a
- * bitmap of 4 KiB pages records which belong to a mapping. Mapping commits, unmapping decommits: committed memory
+ * reserves the largest of 256 and 128 MiB the process can get, and commits zeroed pages; a bitmap of 4 KiB pages records which belong to a mapping. Mapping commits, unmapping decommits: committed memory
  * is real RAM, decommitted pages fault and cost nothing. */
 
 #include "gc/MemorySymbian.h"
@@ -28,6 +27,8 @@ uintptr_t gBase;
 size_t gPages;
 uint32_t* gUsed;  // one bit per page: part of a mapping
 size_t gHint;     // where the next search starts (next fit)
+size_t gMapped;   // pages in mappings
+size_t gPeak;     // the most mapped, logged in 32 MiB steps
 
 bool Used(size_t aPage) { return gUsed[aPage >> 5] & (1u << (aPage & 31)); }
 
@@ -45,10 +46,15 @@ bool Reserve() {
   if (gReady) {
     return true;
   }
-  static const size_t kSizes[] = {1024u << 20, 512u << 20, 256u << 20,
-                                  128u << 20};
+  // the local data area is 2028 MiB and the engine's heap chunk takes 1152 of it: a 512 MiB reservation left too
+  // little for code and thread stacks (rayon's spawn failed with EAGAIN on the Pixel, browser WB10f)
+  static const size_t kSizes[] = {256u << 20, 128u << 20};
   for (size_t size : kSizes) {
-    TInt r = gChunk.CreateDisconnectedLocal(0, 0, TInt(size));
+    // committed pages read zero, like mmap's: wasm memories count on it (EKA2 fills new memory with 0x03)
+    TChunkCreateInfo info;
+    info.SetDisconnected(0, 0, TInt(size));
+    info.SetClearByte(0);
+    TInt r = gChunk.Create(info);
     if (r != KErrNone) {
       RDebug::Printf("js gc: no %d MiB chunk (%d)", TInt(size >> 20), r);
     }
@@ -104,6 +110,11 @@ void* MapAligned(size_t aLength, size_t aAlignment) {
     if (r == KErrNone) {
       Mark(page, count, true);
       gHint = page + count;
+      gMapped += count;
+      if (gMapped > gPeak + (32u << 20) / kPage) {
+        gPeak = gMapped;
+        RDebug::Printf("js gc: %d MiB mapped", TInt(gMapped * kPage >> 20));
+      }
       result = reinterpret_cast<void*>(gBase + page * kPage);
     } else {
       RDebug::Printf("js gc: map %d KiB (align %d KiB) failed (%d)",
@@ -119,6 +130,7 @@ void Unmap(void* aRegion, size_t aLength) {
   pthread_mutex_lock(&gLock);
   gChunk.Decommit(TInt(page * kPage), TInt(aLength));  // pages already decommitted are fine
   Mark(page, aLength / kPage, false);
+  gMapped -= aLength / kPage;
   if (page < gHint) {
     gHint = page;
   }

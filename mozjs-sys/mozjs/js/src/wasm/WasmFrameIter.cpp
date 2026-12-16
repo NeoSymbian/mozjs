@@ -2623,6 +2623,9 @@ const char* wasm::ThunkedNativeToDescription(SymbolicAddress func) {
     case SymbolicAddress::PrintText:
     case SymbolicAddress::Printf:
 #endif
+#ifdef __symbian__
+    case SymbolicAddress::SymbianTrapEntry:
+#endif
     case SymbolicAddress::Limit:
       break;
   }
