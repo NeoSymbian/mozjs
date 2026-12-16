@@ -154,10 +154,10 @@ new file mode 100644
 index 00000000..76ac3669
 --- /dev/null
 +++ b/js/src/gc/MemorySymbian.cpp
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,156 @@
 +/* SPDX-License-Identifier: Apache-2.0
 + * NeoSymbian: the GC's pages from one disconnected EKA2 chunk (MemorySymbian.h; docs browser-js.md). The chunk
-+ * reserves the largest of 256 and 128 MiB the process can get; a bitmap of 4 KiB pages records which belong to a mapping. Mapping commits, unmapping decommits: committed memory
++ * reserves the largest of 256 and 128 MiB the process can get, and commits zeroed pages; a bitmap of 4 KiB pages records which belong to a mapping. Mapping commits, unmapping decommits: committed memory
 + * is real RAM, decommitted pages fault and cost nothing. */
 +
 +#include "gc/MemorySymbian.h"
@@ -207,7 +207,11 @@ index 00000000..76ac3669
 +  // little for code and thread stacks (rayon's spawn failed with EAGAIN on the Pixel, browser WB10f)
 +  static const size_t kSizes[] = {256u << 20, 128u << 20};
 +  for (size_t size : kSizes) {
-+    TInt r = gChunk.CreateDisconnectedLocal(0, 0, TInt(size));
++    // committed pages read zero, like mmap's: wasm memories count on it (EKA2 fills new memory with 0x03)
++    TChunkCreateInfo info;
++    info.SetDisconnected(0, 0, TInt(size));
++    info.SetClearByte(0);
++    TInt r = gChunk.Create(info);
 +    if (r != KErrNone) {
 +      RDebug::Printf("js gc: no %d MiB chunk (%d)", TInt(size >> 20), r);
 +    }
